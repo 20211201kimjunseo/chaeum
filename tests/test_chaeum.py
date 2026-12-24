@@ -1,0 +1,650 @@
+"""모델 없이 도는 검사. 실행: python -m unittest discover -s tests"""
+import io
+import os
+import random
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+os.environ["CHAEUM_DATA_DIR"] = _tmp.name
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from chaeum import generate, llm, roster  # noqa: E402
+from chaeum.extract import ExtractError, _math, clean, extract, split_text, unwrap  # noqa: E402
+from chaeum.main import app  # noqa: E402
+from chaeum.retrieval import Index, same_answer, similar  # noqa: E402
+
+TEXT = ("광합성은 식물이 빛에너지를 이용하여 이산화 탄소와 물로 양분을 만드는 과정이다.\n"
+        "광합성은 엽록체에서 일어난다.\n증산 작용은 잎의 기공에서 물이 수증기로 빠져나가는 현상이다.")
+READY = {"provider": "test", "model": "test", "ready": True, "message": ""}
+
+
+def fake_llm(_system, user, schema, temperature=0.4):
+    props = schema["properties"]
+    if "correct" in props:
+        fake_llm.n += 1
+        return {"question": f"{fake_llm.n * 7919} 광합성이 일어나는 곳은?",
+                "correct": "엽록체", "explanation": "엽록체에서 일어난다.",
+                "wrong": [{"text": t, "reason": t + " 쪽이라고 생각했다."} for t in ("핵", "기공", "뿌리털", "물관")]}
+    if "correct_numbers" in props:
+        line = next(x for x in user.splitlines() if x.endswith(". 엽록체"))
+        return {"reason": "", "correct_numbers": [int(line[0])]}
+    if "verdict" in props:
+        return {"check": "", "why": "", "verdict": "문제없음" if "check" in props else "배워야 풀 수 있음"}
+    if "sentences" in props:
+        return {"sentences": [{"claim": "", "relation": "일치"}]}
+    if "results" in props and "fact" in props["results"]["items"]["properties"]:
+        return {"results": [{"fact": "", "verdict": "틀린 생각"}] * props["results"]["minItems"]}
+    if "results" in props:
+        one = props["results"]["items"]["properties"]
+        n = props["results"]["minItems"]
+        return {"results": [{"missing": "없음", "work": "", "answer": "a"} if "missing" in one
+                            else {"reason": "", "verdict": "문제없음"}] * n}
+    if "steps" in props:
+        fake_llm.plan_prompt = user
+        return {"diagnosis": "d", "focus": [{"concept": "c", "explanation": "e"}], "steps": [
+            {"title": "t", "minutes": 5, "activity": "a", "teacher_talk": "k"}],
+            "tasks": [{"question": "q", "hint": "h", "answer": "a"}]}
+    return {"concepts": [{"name": "광합성", "description": "설명"}], "objectives": ["광합성을 설명할 수 있다"]}
+
+
+fake_llm.n = 0
+
+
+class TaskTest(unittest.TestCase):
+    """학생은 보강과제 종이만 본다. 재료가 빠진 과제를 가려야 한다."""
+
+    def gap(self, question, hint="", answer="a"):
+        return generate._task_gap({"question": question, "hint": hint, "answer": answer})
+
+    def test_half_of_a_pair_is_not_accepted(self):
+        raw = {"question": "위험성평가에서 참여가 가장 중요한 두 부류는 누구인가?", "explanation": "두 부류의 참여가 중요해요.",
+               "misconceptions": [{"answer": "사업주", "reason": "총괄하는 사람이 가장 중요하다고 생각했다."}],
+               "answer": "관리감독자와 현장 근로자", "accepted": ["관리감독자", "현장 근로자", "관리감독자, 현장근로자"]}
+        self.assertEqual(generate.build_item("short", raw, random.Random(1))["accepted"], ["관리감독자, 현장근로자"])
+
+    def test_hint_spells_the_answer(self):
+        q = "1170년에 일어나 고려를 전기와 후기로 나누는 사건은 무엇인가요?"
+        self.assertTrue(self.gap(q, "무신들이 일으킨 정변이라는 뜻입니다.", "무신정변"))
+        self.assertFalse(self.gap(q, "군인들이 권력을 잡은 사건입니다.", "무신정변"))
+
+    def test_missing_material(self):
+        for q in ("다음 리스트에서 인덱스 1번이 가리키는 숫자는 무엇인가요?", "다음 코드의 실행 결과로 나오는 숫자를 쓰세요.",
+                  "다음 문장이 왜 틀렸는지 이유를 써보세요.", "다음 빈칸에 들어갈 알맞은 말을 쓰세요. (현재완료의 형태)", ""):
+            self.assertTrue(self.gap(q), q)
+        self.assertTrue(self.gap("알맞은 것은 무엇인가요?\n1. 농사직설\n2. 측우기"))
+        self.assertTrue(self.gap("중복되는 해를 무엇이라고 하나요?", "자료 1의 '4. 중근' 부분을 읽어보세요."))
+
+    def test_answer_shown(self):
+        self.assertTrue(self.gap("코랩을 쓰려면 무엇이 필요한가요?", "구글 계정으로 써요", "구글 계정"))
+        self.assertTrue(self.gap("자격루는 스스로 시각을 알리는 물시계이다. 무엇인가요?", "", "자격루"))
+        self.assertEqual(self.gap("빈칸에 '시점' 또는 '기간'을 쓰세요.\nsince 뒤에는 (      )이 온다.", "언제부터인지 떠올려요.", "시점"), "")
+
+    def test_retry_changes_sampling(self):
+        """되풀이로 끊긴 답은 온도를 바꾸어 다시 받는다."""
+        import httpx
+        seen = []
+
+        def call(_messages, _schema, temperature, _attempt=0):
+            seen.append(temperature)
+            if len(seen) == 1:
+                req = httpx.Request("POST", "http://x")
+                raise httpx.HTTPStatusError("500", request=req, response=httpx.Response(500, text="token repeat limit reached", request=req))
+            return '{"a": 1}'
+        with patch.object(llm, "_ollama", call), patch.object(llm.config, "PROVIDER", "ollama"):
+            self.assertEqual(llm.chat_json("", "", {}, 0), {"a": 1})
+        self.assertGreater(seen[1], seen[0])
+
+    def test_untaught(self):
+        item = {"question": "이름을 바꾸면 바뀐 이름이 된다.", "choices": [], "answer": "O"}
+        with patch.object(llm, "chat_json", lambda *a, **k: {"why": "", "verdict": "배우지 않아도 풀림"}):
+            self.assertIn("배우지 않아도", generate._untaught(item, {"grade": "", "subject": ""}))
+
+    def test_complete(self):
+        for q in ("다음 코드의 실행 결과를 쓰세요.\nprint(1 + 2)", "빈칸을 채우세요.\n여름에는 (      )쪽 바다에서 바람이 분다.",
+                  "60 m를 10초 동안 달린 학생의 평균 속력은 몇 m/s인가요?", "다음 이차방정식의 해를 구하세요. x² - 5x + 6 = 0"):
+            self.assertEqual(self.gap(q), "", q)
+
+    def test_only_bad_tasks_are_remade(self):
+        good = {"question": "3 + 4 는 얼마인가요?", "hint": "h", "answer": "7"}
+        bad = {"question": "다음 코드의 실행 결과를 쓰세요.", "hint": "h", "answer": "6"}
+        fresh = {"question": "2 + 2 는 얼마인가요?", "hint": "h", "answer": "4"}
+
+        def model(system, user, schema, temperature=0.4):
+            return {"tasks": [dict(fresh)]} if "tasks" in schema["properties"] else fake_llm(system, user, schema)
+        with patch.object(llm, "chat_json", model):
+            out = generate._sound_tasks([dict(good), dict(bad)], "", "")
+        self.assertEqual([(t["question"], t["note"]) for t in out], [(good["question"], ""), (fresh["question"], "")])
+
+    def test_section(self):
+        text = "1. 속력\n예제) 100 ÷ 20 = 5 이다.\n\n2. 등속 운동\n속력이 변하지 않는 운동이다."
+        self.assertFalse(generate._has_examples(generate._section(text, "속력이 변하지 않는 운동이다.")))
+        self.assertTrue(generate._has_examples(generate._section(text, "예제) 100 ÷ 20 = 5 이다.")))
+
+
+class ExtractTest(unittest.TestCase):
+    def test_plain_and_cp949(self):
+        self.assertEqual(extract("a.txt", TEXT.encode("cp949"))[0][0]["text"], TEXT)
+
+    def test_split_keeps_every_character(self):
+        text = "가나다라마. " * 500
+        self.assertEqual("".join("".join(split_text(text, 100)).split()), "".join(text.split()))
+
+    def test_pptx_table_and_docx(self):
+        from docx import Document
+        from pptx import Presentation
+        from pptx.util import Inches
+        deck, buf = Presentation(), io.BytesIO()
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        slide.shapes.add_textbox(0, 0, Inches(5), Inches(1)).text_frame.text = TEXT
+        slide.shapes.add_table(1, 2, 0, 0, Inches(4), Inches(1)).table.cell(0, 1).text = "표안의글자"
+        deck.save(buf)
+        page = extract("a.pptx", buf.getvalue())[0][0]
+        self.assertIn("표안의글자", page["text"])
+        self.assertEqual(page["unit"], "슬라이드")
+        doc, buf = Document(), io.BytesIO()
+        doc.add_paragraph(TEXT)
+        doc.save(buf)
+        self.assertIn("엽록체", extract("a.docx", buf.getvalue())[0][0]["text"])
+
+    def test_hwpx(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("Contents/section0.xml", '<s xmlns:hp="u"><hp:p><hp:run><hp:t>' + TEXT + "</hp:t></hp:run></hp:p></s>")
+        self.assertIn("기공", extract("a.hwpx", buf.getvalue())[0][0]["text"])
+
+    def test_errors(self):
+        for name, data in (("a.exe", b"x"), ("a.pdf", b"broken"), ("a.txt", b" ")):
+            with self.assertRaises(ExtractError):
+                extract(name, data)
+
+
+    def test_code_indent_kept(self):
+        self.assertEqual(clean("def f(x):\n    return x ** 2\n   그냥   글"), "def f(x):\n    return x ** 2\n그냥 글")
+
+    def test_unwrap_wide_gap(self):
+        """줄 간격이 넓고 괄호가 섞인 PDF 도 문장이 이어진다."""
+        page = "광종은 쌍기(雙冀)의 건의로 과거제도를 시행하여 왕권을 강\n\n화하였고 호족의 힘을 약하게 만들고자 하였으며 인재를 뽑\n\n았다."
+        lines = page.split("\n\n")
+        self.assertEqual(unwrap(page + "\n끝 ", frozenset(x.replace(" ", "") for x in lines)).split("\n")[0],
+                         "광종은 쌍기(雙冀)의 건의로 과거제도를 시행하여 왕권을 강화하였고 호족의 힘을 약하게 만들고자 하였으며 인재를 뽑았다.")
+
+    def test_side_text(self):
+        import pymupdf
+        doc = pymupdf.open()
+        page = doc.new_page()
+        for i in range(6):
+            page.insert_text((60, 100 + i * 20), f"Body line {i} explains how the safety sign is painted.")
+        page.insert_text((560, 200), "Chapter Side Title", rotate=270)
+        text = extract("a.pdf", doc.tobytes())[0][0]["text"]
+        self.assertNotIn("Side", text)
+        self.assertEqual(text.count("Body line"), 6)
+
+    def test_private_symbols(self):
+        text = "산업안전보건법은 \ue0be사업주\ue0bf의 의무를 정한다. X \uf0ae Y 이면 X 가 Y 를 결정한다고 한다."
+        self.assertEqual(extract("a.txt", text.encode())[0][0]["text"],
+                         "산업안전보건법은 사업주의 의무를 정한다. X → Y 이면 X 가 Y 를 결정한다고 한다.")
+
+    def test_radical_forms(self):
+        text = "\u2fbc麗史는 조선 초기에 편찬된 고려의 역사책이며 여러 차례 고쳐 쓴 끝에 완성되었다고 한다."
+        self.assertTrue(extract("a.txt", text.encode())[0][0]["text"].startswith("高麗史는"))
+
+    def test_symbol_bullet(self):
+        self.assertEqual(clean("\uf06e 정규화의 뜻\n  \uf0a7이상 현상"), "• 정규화의 뜻\n• 이상 현상")
+
+    def test_unwrap(self):
+        page = ("광합성은 식물이 빛에너지를 이용하여 이산화 탄소와 물로\n포도당을 만드는 과정이다.\n"
+                "• 엽록체에서 일어나는 과정이며 초록색 색소가 들어 있는\n• 다음 항목")
+        self.assertEqual(unwrap(page).split("\n"), [
+            "광합성은 식물이 빛에너지를 이용하여 이산화 탄소와 물로 포도당을 만드는 과정이다.",
+            "• 엽록체에서 일어나는 과정이며 초록색 색소가 들어 있는", "• 다음 항목"])
+
+    def test_office_math(self):
+        from xml.etree import ElementTree
+        xml = ('<m:oMath xmlns:m="u"><m:r><m:t>x=</m:t></m:r><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num>'
+               '<m:den><m:rad><m:deg/><m:e><m:r><m:t>2</m:t></m:r></m:e></m:rad></m:den></m:f>'
+               '<m:sSup><m:e><m:r><m:t>y</m:t></m:r></m:e><m:sup><m:r><m:t>3</m:t></m:r></m:sup></m:sSup></m:oMath>')
+        self.assertEqual(_math(ElementTree.fromstring(xml)), "x=(1)/(√(2))y^(3)")
+
+    def test_picture_slides_are_reported(self):
+        from pptx import Presentation
+        from pptx.util import Inches
+        deck, buf = Presentation(), io.BytesIO()
+        deck.slides.add_slide(deck.slide_layouts[6])
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        slide.shapes.add_textbox(0, 0, Inches(5), Inches(1)).text_frame.text = TEXT
+        deck.save(buf)
+        pages, notice = extract("a.pptx", buf.getvalue())
+        self.assertEqual(pages[0]["no"], 2)
+        self.assertIn("1개 슬라이드(1)", notice)
+
+
+class LogicTest(unittest.TestCase):
+    def test_answers_with_numbers(self):
+        self.assertFalse(same_answer("-2", "2"))
+        self.assertFalse(same_answer("x = −2", "x=2"))
+        self.assertTrue(same_answer("x = −2", "-2"))
+        self.assertTrue(same_answer("엽록체입니다", "엽록체"))
+        self.assertEqual(similar("x+2=5의 해는?", "x+3=5의 해는?"), 0)
+
+    def test_tidy(self):
+        self.assertEqual(generate._tidy("**기화**는 2**3 이다"), "기화는 2**3 이다")
+        self.assertEqual(generate._tidy(r"$x^2 \times \frac{1}{2}$"), "x² × (1)/(2)")
+
+    def test_leaked_answer(self):
+        wrong = ["근의 공식을 이용한 풀이", "중근을 이용한 풀이"]
+        self.assertTrue(generate._leaks("두 일차식의 곱으로 인수분해하여 푸는 방법은?", "인수분해를 이용한 풀이", wrong))
+        self.assertFalse(generate._leaks("이산화 탄소 농도가 높아질 때 광합성량은?", "농도가 높아질수록 증가한다", ["농도가 높아질수록 감소한다"]))
+
+    def test_example_material(self):
+        self.assertTrue(generate._has_examples("예제) x²-5x+6=0 을 풀면 x=2"))
+        self.assertFalse(generate._has_examples(TEXT))
+
+    def test_decimal_choices_kept(self):
+        raw = fake_llm("", "", generate.SCHEMAS["choice"])
+        raw["correct"] = "1.5"
+        raw["wrong"][0]["text"] = "2) 핵"
+        item = generate.build_item("choice", raw, random.Random(1))
+        self.assertIn("1.5", item["choices"])
+        self.assertIn("핵", item["choices"])
+
+    def test_true_belief_is_flagged(self):
+        item = generate.build_item("choice", fake_llm("", "", generate.SCHEMAS["choice"]), random.Random(1))
+        item["type"] = "choice"
+        answer = {"results": [{"fact": "", "verdict": "틀린 생각"}] * 3 + [{"fact": "", "verdict": "맞는 말이라 오답의 까닭이 못 된다"}]}
+        for leads, flagged in (("이 오답을 고르지 않는다", True), ("이 오답을 고른다", False)):
+            model = lambda _s, _u, schema, **_k: answer if "results" in schema["properties"] else {"think": "", "verdict": leads}
+            with patch.object(llm, "chat_json", model):
+                self.assertEqual(item["misconceptions"][3]["reason"] in generate._beliefs(item, "자료"), flagged)
+
+    def test_belief_repeating_a_true_statement(self):
+        says = "애트리뷰트들 간의 종속성을 분석하여 하나의 릴레이션을 분해하는 과정을 정규화라고 한다."
+        self.assertTrue(generate._repeats(says, "릴레이션을 분해하는 과정 자체가 정규화라고 생각했다."))
+        self.assertFalse(generate._repeats(says, "릴레이션을 분해하는 과정은 정규화가 아니라고 생각했다."))
+
+    def test_example_material_every_type(self):
+        """풀이 예제가 있는 자료에서 네 유형이 모두 끝까지 만들어지는지 본다."""
+        text = "이차방정식은 인수분해로 풀 수 있다.\n예제) x²-5x+6=0 을 풀면 x=2 또는 x=3 이다.\n두 해가 같으면 중근이라고 한다."
+        asked = []
+
+        def model(_system, user, schema, temperature=0.4):
+            props = schema["properties"]
+            asked.append("work" in props)
+            if "sentences" in props:
+                return {"sentences": [{"claim": "x=1", "relation": "어긋남"}]}
+            if "results" in props:
+                return fake_llm("", "", schema)
+            if "verdict" in props:
+                return {"check": "", "why": "", "verdict": "문제없음" if "check" in props else "배워야 풀 수 있음"}
+            if "correct_numbers" in props:
+                return {"reason": "", "correct_numbers": []}
+            if "reason" in props:
+                return {"reason": "", "answer": "O" if "enum" in props["answer"] else "7"}
+            wrong = [{"answer": "9", "reason": "부호를 거꾸로 생각했다."}]
+            return {"question": "x²-49=0 의 양수인 해는 7이다." if "misconception" in props else "x²-49=0 의 양수인 해를 구하면?",
+                    "correct": "7", "wrong": [{"text": str(n), "reason": "부호를 거꾸로 생각했다."} for n in range(1, 5)],
+                    "answer": "O" if "misconception" in props else "7", "accepted": [], "explanation": "7²=49예요.",
+                    "misconception": "49의 제곱근을 거꾸로 생각했다.", "misconceptions": wrong, "rubric": [{"criterion": "해를 썼다", "points": 5}]}
+        index = Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": text}])
+        lesson = {"title": "t", "subject": "수학", "grade": "중3"}
+        for kind in generate.TYPES:
+            with patch.object(llm, "chat_json", model):
+                item = generate.make_item(index, lesson, {"type": kind, "difficulty": "중", "objective": "해를 구할 수 있다"}, [])
+            self.assertEqual(bool(item["notes"]), kind == "choice")  # 객관식만 다시 풀기 답이 달라 표시된다.
+        self.assertTrue(any(asked))
+
+    def test_repeated_words_in_options(self):
+        self.assertTrue(generate._repeated(["데이터를 수집하여 정보를 찾기 위해서", "웹 자원을 컴퓨터가 이해하기 위해서", "목소리를 정확하게 인식하기 위해서",
+                                            "상황에 맞는 행동을 하기 위해서", "언어를 서로 번역하기 위해서"]))
+        self.assertTrue(generate._repeated(["데이터의 특성을 미리 파악해 놓을 수 있다", "데이터를 미리 모아 놓을 수 있다", "데이터를 미리 모아 놓을 수 없다",
+                                            "데이터를 정답과 함께 모아 놓을 수 있다", "데이터를 규칙으로 분류해 놓을 수 있다"]))
+        self.assertFalse(generate._repeated(["증산 작용", "광합성 작용", "호흡 작용", "소화 작용", "배설 작용"]))
+        self.assertFalse(generate._repeated(["빛의 세기가 강하다", "온도가 매우 낮다", "물이 거의 없다", "기공이 모두 닫힌다", "잎이 아주 크다"]))
+
+    def test_reordered_option_is_duplicate(self):
+        raw = fake_llm("", "", generate.SCHEMAS["choice"])
+        raw["wrong"][0]["text"], raw["wrong"][1]["text"] = "x=2 또는 x=-3", "x=-3 또는 x=2"
+        with self.assertRaises(ValueError):
+            generate.build_item("choice", raw, random.Random(0))
+        self.assertEqual(generate._tidy_reason("부호를 잘못 계산했다고 생각했다."), "부호를 잘못 계산했다.")
+        self.assertEqual(generate._tidy_reason("부호를 잘못 계산하여 x=2가 해라고 생각했다."), "부호를 잘못 계산하여 x=2가 해라고 생각했다.")
+
+    def test_duplicate_is_dropped_before_checking(self):
+        index = Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": TEXT}])
+        lesson, slot = {"title": "t", "subject": "", "grade": ""}, {"type": "choice", "difficulty": "하", "objective": "광합성"}
+        first, prompts = None, []
+
+        def model(system, user, schema, temperature=0.4):
+            out = fake_llm(system, user, schema, temperature)
+            if "correct" in schema["properties"]:
+                prompts.append(user)
+                if len(prompts) == 1:
+                    out["question"] = first["question"]  # 이미 낸 문항을 또 만든다.
+            else:
+                self.assertGreater(len(prompts), 1)  # 중복 문항은 확인까지 가지 않는다.
+            return out
+        with patch.object(llm, "chat_json", fake_llm):
+            first = generate.make_item(index, lesson, slot, [])
+        with patch.object(llm, "chat_json", model):
+            second = generate.make_item(index, lesson, slot, [first])
+        self.assertEqual((len(prompts), second["notes"]), (2, []))
+        self.assertIn(first["question"], prompts[0])
+        self.assertIn("비슷합니다", prompts[1])
+
+    def test_wrong_premise_is_flagged(self):
+        index = Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": TEXT}])
+
+        def model(system, user, schema, temperature=0.4):
+            if "check" in schema["properties"]:
+                return {"check": "열 살부터는 10년 동안과 다르다.", "verdict": "잘못됨"}
+            return fake_llm(system, user, schema, temperature)
+        with patch.object(llm, "chat_json", model):
+            item = generate.make_item(index, {"title": "t", "subject": "", "grade": ""},
+                                      {"type": "choice", "difficulty": "하", "objective": "광합성"}, [])
+        self.assertIn("10년 동안과 다르다", item["notes"][0])
+
+    def test_schema_for_external_api(self):
+        self.assertNotIn("minLength", str(llm._portable(generate._obj(reason=generate.REASON))))
+
+    def test_utf16_and_thin_file(self):
+        self.assertIn("광합성", extract("a.txt", TEXT.encode("utf-16"))[0][0]["text"])
+        with self.assertRaisesRegex(ExtractError, "자뿐"):
+            extract("a.txt", "광합성은 식물이 하는 일이다.".encode())
+
+    def test_guide_sentences_skipped(self):
+        pages = [{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": "앙상블 모델을 배웁니다.\n코랩 사용법을 배웁니다.\n트리 여러 개를 합치는 모델이 있다."},
+                 {"id": 2, "file": "a", "no": 2, "unit": "쪽", "text": "인공지능은 사람처럼 학습하고 추론하는 시스템을 만드는 기술이다."}]
+        index = Index(pages)
+        self.assertEqual([s["page_id"] for s in index.sentences], [2])
+        self.assertEqual(len(index.around(index.chunks[1])), 2)
+
+    def test_repeated_header_is_not_evidence(self):
+        pages = [{"id": i, "file": "a", "no": i, "unit": "쪽", "text": f"머신러닝 강의 자료입니다.\n{i}번째 내용은 서로 다른 설명이다."} for i in range(1, 6)]
+        self.assertFalse([s for s in Index(pages).sentences if "강의 자료" in s["text"]])
+
+    def test_slots(self):
+        slots = generate.make_slots(["가", "나"], {"choice": 5, "ox": 3, "essay": 2}, {"하": 3, "중": 5, "상": 2})
+        self.assertEqual(len(slots), 10)
+        count = {lv: sum(s["difficulty"] == lv for s in slots) for lv in generate.LEVELS}
+        self.assertEqual(count, {"하": 3, "중": 5, "상": 2})
+        self.assertEqual(sum(s["objective"] == "가" for s in slots), 5)
+
+    def test_slots_zero_ratio(self):
+        slots = generate.make_slots(["가"], {"choice": 3}, {"하": 0, "중": 1, "상": 0})
+        self.assertEqual({s["difficulty"] for s in slots}, {"중"})
+
+    def test_shuffle_keeps_answer_and_reasons(self):
+        raw = fake_llm("", "", generate.SCHEMAS["choice"])
+        for seed in range(30):
+            item = generate.build_item("choice", raw, random.Random(seed))
+            self.assertEqual(item["choices"][item["answer"]], "엽록체")
+            for m in item["misconceptions"]:
+                self.assertEqual(m["reason"], item["choices"][int(m["answer"]) - 1] + " 쪽이라고 생각했다.")
+
+    def test_duplicate_choices_rejected(self):
+        raw = fake_llm("", "", generate.SCHEMAS["choice"])
+        raw["wrong"][0]["text"] = "엽록체"
+        with self.assertRaises(ValueError):
+            generate.build_item("choice", raw, random.Random(0))
+
+    def test_pick_uses_each_sentence_once(self):
+        index = Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": "1. 증산 작용\n" + TEXT}])
+        used = set()
+        for _ in range(3):
+            used.add(index.pick("증산 작용을 설명할 수 있다", used)["text"])
+        self.assertEqual(used, set(TEXT.split("\n")))
+        self.assertTrue(index.pick("증산", used | {"1. 증산 작용"})["text"])
+
+    def test_bad_forms_rejected(self):
+        bad = [("ox", {"question": "산소가 나오는가?", "answer": "O"}),
+               ("choice", {"question": "기체는? A) 산소 B) 물 C) 흙"}),
+               ("short", {"question": "산소를 무엇이라 하는가?", "answer": "산소"}),
+               ("short", {"question": "이 기체는 무엇인가?", "answer": "가" * 40}),
+               ("essay", {"question": "까닭을 설명하시오.", "rubric": [{"criterion": "가", "points": 2}]})]
+        for kind, raw in bad:
+            with self.assertRaises(ValueError):
+                generate._check_form(kind, raw)
+
+
+def form_raw(right, wrong):
+    line = lambda kind, i: {"text": f"{kind} {'가나다라마'[i]} 설명이다.", "reason": f"{kind} {'가나다라마'[i]} 때문이라고 생각했다."}
+    return {"topic": "광합성", "explanation": "거짓인 설명은 까닭이 달라요.",
+            "true_ones": [line("참", i) for i in range(right)], "false_ones": [line("거짓", i) for i in range(wrong)]}
+
+
+class FormTest(unittest.TestCase):
+    """부정형과 합답형은 정답을 프로그램이 정한다. 섞어도 참·거짓과 맞아야 한다."""
+
+    def test_combo_answer_matches_truth(self):
+        for seed in range(60):
+            right = 1 + seed % 2
+            item = generate.build_form("combo", form_raw(right, 3 - right), random.Random(seed))
+            lines = dict(x.split(". ", 1) for x in item["question"].split("<보기>\n")[1].splitlines())
+            truth = ", ".join(k for k in "ㄱㄴㄷ" if lines[k].startswith("참"))
+            self.assertEqual(item["choices"][item["answer"]], truth)
+            self.assertEqual(len(set(item["choices"])), 5)
+            self.assertEqual({int(m["answer"]) - 1 for m in item["misconceptions"]}, set(range(5)) - {item["answer"]})
+            for m in item["misconceptions"]:  # 까닭은 그 보기가 실제로 틀리게 본 문장의 것이다.
+                letter, reason = m["reason"].split(": ", 1)
+                self.assertNotEqual(letter in item["choices"][int(m["answer"]) - 1], letter in truth)
+                self.assertTrue(reason.startswith(lines[letter][:4].strip()))
+
+    def test_not_form(self):
+        for seed in range(20):
+            item = generate.build_form("not", form_raw(4, 1), random.Random(seed))
+            self.assertTrue(item["choices"][item["answer"]].startswith("거짓"))
+            self.assertEqual(len(item["misconceptions"]), 4)
+
+    def test_bad_forms(self):
+        same, label = form_raw(4, 1), form_raw(4, 1)
+        same["true_ones"][0]["text"] = same["true_ones"][1]["text"]
+        label["explanation"] = "ㄱ은 자료와 달라서 틀려요."
+        for raw in (same, label, form_raw(3, 1)):
+            with self.assertRaises(ValueError):
+                generate.build_form("not", raw, random.Random(0))
+
+    def test_slots_mix_forms(self):
+        slots = generate.make_slots(["가"], {"choice": 5, "ox": 2}, {"중": 1}, True)
+        self.assertEqual([s["form"] for s in slots], ["basic", "combo", "basic", "not", "basic", "basic", "basic"])
+
+    def test_make_and_fall_back(self):
+        index = Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": TEXT}])
+        lesson, slot = {"title": "t", "subject": "", "grade": ""}, {"type": "choice", "difficulty": "중", "objective": "광합성", "form": "combo"}
+
+        def model(wrong_judge):
+            def call(system, user, schema, temperature=0.4):
+                props = schema["properties"]
+                if "true_ones" in props:
+                    return form_raw(props["true_ones"]["minItems"], props["false_ones"]["minItems"])
+                if "results" in props and "자료로 알 수 없음" in str(props):
+                    texts = [x for x in user.split("[문장]\n")[1].splitlines() if x[:1].isdigit()]
+                    return {"results": [{"reason": "", "verdict": "틀림" if wrong_judge or "거짓" in t else "맞음"} for t in texts]}
+                return fake_llm(system, user, schema)
+            return call
+        with patch.object(llm, "chat_json", model(False)):
+            item = generate.make_item(index, lesson, slot, [])
+        self.assertEqual((item["form"], item["notes"], "lines" in item, "beliefs" in item), ("combo", [], False, False))
+        with patch.object(llm, "chat_json", model(True)):  # 세 번 걸리면 기본형으로 만든다.
+            item = generate.make_item(index, lesson, slot, [])
+        self.assertEqual((item.get("form"), item["notes"]), (None, []))
+
+
+def book(*sheets):
+    from openpyxl import Workbook
+    wb, buf = Workbook(), io.BytesIO()
+    wb.remove(wb.active)
+    for rows in sheets:
+        ws = wb.create_sheet()
+        for row in rows:
+            ws.append(row)
+    wb.save(buf)
+    return buf.getvalue()
+
+
+class RosterTest(unittest.TestCase):
+    WANT = ["1 김민수", "2 이서연", "3 남궁민"]
+
+    def test_excel(self):
+        rows = [["2학년 3반 출석부"], ["담임", "박교사"], [], ["번호", "성 명", "성별", "1일"], [2, "이서연", "여", "/"],
+                [1.0, "김 민 수", "남", None], [3, "남궁민", "남", None], [None, "합계", 3, None]]
+        self.assertEqual(roster.read("a.xlsx", book(rows, rows)), self.WANT)
+
+    def test_two_columns(self):
+        rows = [["번호", "이름", "비고", "번호", "이름", "비고"], [1, "김민수", "", 3, "남궁민", ""], [2, "이서연", "", None, None, ""]]
+        self.assertEqual(roster.read("a.xlsx", book(rows)), self.WANT)
+
+    def test_university(self):
+        rows = [["순번", "학과", "학번", "이름"], [1, "컴퓨터공학과", 20241234, "이서연"], [2, "컴퓨터공학과", 20231111, "Nguyen Van An"]]
+        self.assertEqual(roster.read("a.xlsx", book(rows)), ["20231111 Nguyen Van An", "20241234 이서연"])
+
+    def test_text_forms(self):
+        for name, text in (("a.csv", "번호,이름\n1,김민수\n2,이서연\n3,남궁민"), ("a.txt", "1. 김민수\n2. 이서연\n3. 남궁민"),
+                           ("a.txt", "출석부\n번호\n이름\n비고\n1\n김민수\n2\n이서연\n전출\n3\n남궁민"),
+                           ("a.xls", "<table><tr><th>번호</th><th>이름</th></tr><tr><td>1</td><td>김민수</td></tr>"
+                                     "<tr><td>2</td><td>이서연</td></tr><tr><td>3</td><td>남궁민</td></tr></table>")):
+            for enc in ("utf-8", "cp949"):
+                self.assertEqual(roster.read(name, text.encode(enc)), self.WANT, text)
+        self.assertEqual(roster.read("a.txt", "김민수\n이서연".encode()), ["김민수", "이서연"])
+
+    def test_docx_and_hwpx(self):
+        from docx import Document
+        doc, buf = Document(), io.BytesIO()
+        table = doc.add_table(0, 3)
+        for row in (["번호", "이름", "비고"], ["1", "김민수", ""], ["2", "이서연", ""], ["3", "남궁민", ""]):
+            for cell, text in zip(table.add_row().cells, row):
+                cell.text = text
+        doc.save(buf)
+        self.assertEqual(roster.read("a.docx", buf.getvalue()), self.WANT)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("Contents/section0.xml", "<s>" + "".join(f"<p><t>{t}</t></p>" for t in
+                        ("번호", "이름", "비고", "1", "김민수", "2", "이서연", "3", "남궁민")) + "</s>")
+        self.assertEqual(roster.read("a.hwpx", buf.getvalue()), self.WANT)
+
+    def test_errors(self):
+        for name, data in (("a.exe", b""), ("a.xlsx", b"x"), ("a.txt", "수업 안내".encode()), ("a.xls", b"\xd0\xcf\x11\xe0")):
+            with self.assertRaises(ExtractError):
+                roster.read(name, data)
+
+    def test_api(self):
+        with TestClient(app) as c:
+            r = c.post("/api/rosters/read", files={"file": ("3반.csv", "번호,이름\n1,김민수".encode())}).json()
+            self.assertEqual(r, {"name": "3반", "students": ["1 김민수"]})
+            self.assertEqual(c.get("/api/rosters").json(), [])  # 읽기만으로는 저장하지 않는다.
+            c.put("/api/rosters", json=r)
+            c.put("/api/rosters", json=r)
+            self.assertEqual(c.get("/api/rosters").json(), [r])
+            self.assertEqual(c.put("/api/rosters", json={"name": "a", "students": []}).status_code, 422)
+            c.delete("/api/rosters", params={"name": "3반"})
+            self.assertEqual(c.get("/api/rosters").json(), [])
+
+
+class ApiTest(unittest.TestCase):
+    def test_flow(self):
+        with patch.object(llm, "chat_json", fake_llm), patch.object(llm, "status", lambda: READY), \
+                TestClient(app) as c:
+            r = c.post("/api/lessons", files={"files": ("광합성.txt", TEXT.encode())}, data={"grade": "중2"})
+            lid = r.json()["id"]
+            url = f"/api/lessons/{lid}"
+            body = {"counts": {"choice": 2}, "mix": {"하": 1, "중": 1, "상": 0}}
+            self.assertEqual(c.post(url + "/sets", json=body).status_code, 422)  # 목표 없음
+            c.post(url + "/analyze")
+            self.assertEqual(c.get(url).json()["objectives"], ["광합성을 설명할 수 있다"])
+            sid = c.post(url + "/sets", json=body).json()["id"]
+            for _ in range(100):
+                s = c.get(f"/api/sets/{sid}").json()
+                if s["status"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual((s["status"], len(s["items"]), s["message"]), ("done", 2, ""))
+            self.assertEqual(c.patch(f"/api/sets/{sid}", json={"title": " "}).status_code, 422)
+            c.patch(f"/api/sets/{sid}", json={"title": "광합성 쪽지시험"})
+            c.patch(url, json={"title": "새 제목", "grade": "", "subject": "과학"})
+            s = c.get(f"/api/sets/{sid}").json()
+            self.assertEqual((s["title"], s["lesson"]["title"], s["lesson"]["grade"], s["lesson"]["subject"]), ("광합성 쪽지시험", "새 제목", "", "과학"))
+            a, b = s["items"]
+            self.assertEqual(a["notes"], [])
+            self.assertEqual(c.put(f"/api/sets/{sid}/order", json={"ids": [b["id"], a["id"]]}).status_code, 200)
+            self.assertEqual(c.put(f"/api/sets/{sid}/order", json={"ids": [a["id"]]}).status_code, 409)
+            edit = {"question": "고친 문항", "choices": ["가", "나"], "answer": 5}
+            self.assertEqual(c.put(f"/api/items/{a['id']}", json=edit).status_code, 422)
+            edit["answer"] = 1
+            self.assertEqual(c.put(f"/api/items/{a['id']}", json=edit).status_code, 200)
+            marks = {str(a["id"]): 0, str(b["id"]): 1}
+            res = {"students": [{"name": "홍길동", "marks": marks}], "cut": {"high": 80, "mid": 50}}
+            self.assertEqual(c.put(f"/api/sets/{sid}/result", json=res).status_code, 200)
+            plan = c.post(f"/api/sets/{sid}/plans/하").json()
+            self.assertTrue(plan["used_result"])
+            with patch("chaeum.pdf.render", lambda url: url.encode()):
+                r = c.get(f"/api/sets/{sid}/pdf", params={"view": "student"})
+                self.assertTrue(r.text.endswith(f"/print?set={sid}&view=student"))
+                self.assertIn("%EC%8B%9C%ED%97%98%EC%A7%80.pdf", r.headers["content-disposition"])
+                for level, code in (("상", 422), ("하", 200)):
+                    self.assertEqual(c.get(f"/api/sets/{sid}/pdf", params={"view": "tasks", "level": level}).status_code, code)
+            self.assertIn("오답률 100%", fake_llm.plan_prompt)
+            self.assertNotIn("홍길동", fake_llm.plan_prompt)
+            c.post(f"/api/items/{a['id']}/regenerate")
+            s = c.get(f"/api/sets/{sid}").json()
+            self.assertNotIn(str(a["id"]), s["result"]["students"][0]["marks"])
+            c.delete(url)
+            self.assertEqual(c.get(f"/api/sets/{sid}").status_code, 404)
+
+    def test_one_bad_item_does_not_stop_the_set(self):
+        real, calls = generate.make_item, []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyError("beliefs")
+            return real(*args, **kwargs)
+        with patch.object(llm, "chat_json", fake_llm), patch.object(llm, "status", lambda: READY), \
+                patch.object(generate, "make_item", flaky), TestClient(app) as c:
+            lid = c.post("/api/lessons", files={"files": ("a.txt", TEXT.encode())}, data={"objectives": "목표"}).json()["id"]
+            sid = c.post(f"/api/lessons/{lid}/sets", json={"counts": {"choice": 2}, "mix": {"중": 1}}).json()["id"]
+            for _ in range(100):
+                s = c.get(f"/api/sets/{sid}").json()
+                if s["status"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual((s["status"], len(s["items"])), ("done", 1))
+            self.assertIn("1개", s["message"])
+
+    def test_settings(self):
+        with patch.object(llm, "status", lambda: READY), TestClient(app) as c:
+            self.assertEqual(c.get("/api/settings").json(), {"school": "", "high": 80, "mid": 50})
+            self.assertEqual(c.put("/api/settings", json={"high": 50, "mid": 60}).status_code, 422)
+            c.put("/api/settings", json={"school": " 채움중 ", "high": 90, "mid": 60})
+            self.assertEqual(c.get("/api/settings").json(), {"school": "채움중", "high": 90, "mid": 60})
+            c.put("/api/settings", json={"school": "", "high": 80, "mid": 50})
+
+    def test_pages_are_not_cached(self):
+        with TestClient(app) as c:
+            for url in ("/", "/print", "/app.js", "/app.css"):
+                r = c.get(url)
+                self.assertEqual((r.status_code, r.headers["cache-control"]), (200, "no-cache"))
+
+    def test_model_down_is_reported(self):
+        def down(*_a, **_k):
+            raise llm.LLMError("모델 서버에 연결할 수 없습니다.")
+        with patch.object(llm, "chat_json", down), patch.object(llm, "status", lambda: READY), TestClient(app) as c:
+            lid = c.post("/api/lessons", files={"files": ("a.txt", TEXT.encode())},
+                         data={"objectives": "목표"}).json()["id"]
+            sid = c.post(f"/api/lessons/{lid}/sets", json={"counts": {"ox": 3}, "mix": {"중": 1}}).json()["id"]
+            for _ in range(100):
+                s = c.get(f"/api/sets/{sid}").json()
+                if s["status"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(s["status"], "failed")
+            self.assertIn("연결", s["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()

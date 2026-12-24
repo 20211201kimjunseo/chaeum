@@ -1,0 +1,663 @@
+import { TYPES, LEVELS, typeName, questionHtml, esc, api, score, levelOf } from "/common.js";
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const main = $("#main");
+const TABS = [["source", "자료"], ["quiz", "문항"], ["result", "결과"], ["plan", "보강 지도"]];
+const MIXES = { easy: ["기초 위주", { 하: 5, 중: 4, 상: 1 }], even: ["고르게", { 하: 3, 중: 5, 상: 2 }], hard: ["심화 위주", { 하: 1, 중: 4, 상: 5 }] };
+
+let external = ""; // 외부 API 를 쓸 때 자료가 전송되는 곳
+let lesson = null, set = null, route = {}, timer = 0, token = 0;
+let selected = null, editing = null, level = "하";
+const busy = new Set(); // 진행 중인 모델 작업. 화면을 다시 그려도 버튼 상태가 유지된다.
+
+// ── 공통 ──
+let toastTimer;
+function toast(text, bad = false) {
+  const el = $("#toast");
+  el.textContent = text;
+  el.className = bad ? "bad" : "";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.textContent = ""), bad ? 7000 : 3000);
+}
+const guard = (fn) => async (...args) => {
+  try { return await fn(...args); } catch (e) { toast(e.message, true); }
+};
+function openBox(html) {
+  const box = $("#dialog");
+  box.innerHTML = html;
+  box.returnValue = "";
+  box.showModal();
+  return new Promise((done) => box.addEventListener("close", () => done(box.returnValue === "yes"), { once: true }));
+}
+const confirmBox = (title, text, action) => openBox(`<form method="dialog"><h2>${esc(title)}</h2><p>${esc(text)}</p><div class="row">
+  <button class="btn" value="">취소</button><button class="btn danger" value="yes">${esc(action)}</button></div></form>`);
+const about = (l) => [l.grade, l.subject, l.unit].filter(Boolean).join(" ");
+// 학년은 학교급과 학년을 골라 '중학교 2학년'으로 저장한다. 목록에 없으면 직접 적는다.
+const SCHOOLS = { 초등학교: 6, 중학교: 3, 고등학교: 3, 대학교: 6, 대학원: 0 };
+function gradeField(value) {
+  const [, school = "", year = ""] = value.match(/^(?:(초등학교|중학교|고등학교|대학교|대학원)\s*)?(?:([1-6])(?:학년)?)?$/) ?? [];
+  const own = value && !school && !year;
+  return `<div class="grade" data-year="${year}"><label class="field"><span>학교급</span><select data-k="school"><option value="">고르지 않음</option>${Object.keys(SCHOOLS).map((n) =>
+      `<option ${n === school ? "selected" : ""}>${n}</option>`).join("")}<option value="own" ${own ? "selected" : ""}>직접 입력</option></select></label>
+    <label class="field" data-k="year-box"><span>학년</span><select data-k="year"></select></label>
+    <label class="field" data-k="own-box"><span>대상</span><input type="text" data-k="own" maxlength="40" value="${esc(own ? value : "")}" placeholder="예: 자격증 준비반"></label></div>`;
+}
+function wireGrade(root) {
+  const box = $(".grade", root), at = (k) => $(`[data-k="${k}"]`, box), school = at("school"), year = at("year");
+  const show = () => {
+    const last = SCHOOLS[school.value] ?? 0, keep = year.value || box.dataset.year;
+    at("own-box").hidden = school.value !== "own";
+    at("year-box").hidden = school.value === "own" || school.value === "대학원";
+    year.disabled = !last;
+    year.innerHTML = `<option value="">${last ? "전체" : "학교급 먼저"}</option>` + Array.from({ length: last }, (_, i) => `<option value="${i + 1}" ${keep === String(i + 1) ? "selected" : ""}>${i + 1}학년</option>`).join("");
+  };
+  school.onchange = show;
+  show();
+  return () => (school.value === "own" ? at("own").value.trim() : [school.value, year.value && year.value + "학년"].filter(Boolean).join(" "));
+}
+// 글자 칸을 고치는 대화상자. fields 는 [이름, 표시, 지금 값, 필수] 목록이고 취소하면 null.
+async function editBox(title, fields) {
+  const ok = openBox(`<form method="dialog" class="stack"><h2>${esc(title)}</h2>${fields.map(([k, name, value, need]) => k === "grade" ? gradeField(value) : `<label class="field"><span>${esc(name)}</span>
+    <input type="text" name="${k}" value="${esc(value)}" maxlength="${need ? 100 : 40}" ${need ? 'required pattern=".*\\S.*" title="한 글자 이상 적어 주세요."' : ""}></label>`).join("")}
+    <div class="row"><button type="button" class="btn" id="box-cancel">취소</button><button class="btn primary" value="yes">저장</button></div></form>`);
+  const inputs = $$("#dialog input[name]"), grade = $("#dialog .grade") && wireGrade($("#dialog"));
+  $("#box-cancel").onclick = () => $("#dialog").close("");
+  inputs[0].select();
+  return await ok ? { ...Object.fromEntries(inputs.map((i) => [i.name, i.value.trim()])), ...(grade ? { grade: grade() } : {}) } : null;
+}
+const DOTS = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>';
+// 자주 쓰지 않는 동작을 모아 두는 점 세 개 메뉴. items 는 [동작, 표시, 속성] 목록이다.
+const menu = (label, items, face = "") => `<details class="menu"><summary class="btn ${face ? "" : "icon"}" ${face ? "" : `aria-label="${esc(label)}"`}>${face || DOTS}</summary><div>${items.map(([act, name, attrs = ""]) =>
+  `<button type="button" data-act="${act}" ${attrs}>${name}</button>`).join("")}</div></details>`;
+const ARROW = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>';
+// 내려받기 메뉴. views 는 [화면, 이름] 목록이다. 같은 내용을 PDF 로 받거나 바로 인쇄한다.
+const downloads = (views) => busy.has("pdf") ? '<button type="button" class="btn busy" disabled>PDF 만드는 중</button>'
+  : menu("다운로드", [...views.map(([v, name]) => ["pdf", `${name} PDF`, `data-view="${v}"`]),
+    ...views.map(([v, name], i) => ["print", `${name} 인쇄`, `data-view="${v}" ${i ? "" : 'class="line"'}`])], `${ARROW}다운로드`);
+addEventListener("click", (e) => $$("details.menu[open]").forEach((d) => { if (!d.contains(e.target) || e.target.closest(".menu > div")) d.open = false; }));
+addEventListener("keydown", (e) => { if (e.key === "Escape") $$("details.menu[open]").forEach((d) => { d.open = false; $("summary", d).focus(); }); });
+const button = (key, label, busyLabel, attrs = "", cls = "") =>
+  `<button type="button" class="btn ${cls} ${busy.has(key) ? "busy" : ""}" ${busy.has(key) ? "disabled" : ""} ${attrs}>${busy.has(key) ? busyLabel : label}</button>`;
+async function work(key, fn, redraw) {
+  if (busy.has(key)) return;
+  busy.add(key);
+  redraw();
+  try { await fn(); } catch (e) { toast(e.message, true); } finally { busy.delete(key); redraw(); }
+}
+const go = (lessonId, tab, setId) => (location.hash = `#/${lessonId}/${tab}${setId ? "/" + setId : ""}`);
+
+async function drawSide() {
+  const list = await api("/lessons");
+  $("#lessons").innerHTML = list.map((l) => `<a href="#/${l.id}/source" ${l.id === route.id ? 'aria-current="page"' : ""}>
+    <b>${esc(l.title)}</b><span>${esc(about(l) || l.created.slice(0, 10))}</span></a>`).join("");
+}
+async function drawModel() {
+  const s = await api("/status");
+  external = s.host;
+  if ($("#external")) showExternal();
+  const el = $("#model");
+  el.className = "model" + (s.ready ? "" : " off");
+  el.textContent = s.ready ? (s.provider === "ollama" ? "이 컴퓨터의 AI 사용 중" : `${s.host}로 자료 전송 중`) : s.message;
+  return s;
+}
+
+// ── 설정 ──
+async function drawSettings(mine) {
+  const [conf, ai] = await Promise.all([api("/settings"), drawModel(), loadRosters()]);
+  if (mine !== token) return;
+  document.title = "설정 - 채움";
+  main.innerHTML = `<div class="start stack"><h1>설정</h1>
+    <form class="card stack" id="conf"><h2>평가지와 채점</h2>
+      <label class="field"><span>학교 이름</span><input type="text" name="school" maxlength="40" value="${esc(conf.school)}" placeholder="적어 두면 인쇄물 위쪽에 함께 나옵니다"></label>
+      <div class="field"><span>성취도 기준</span><div class="cut"><label>상 <input type="number" name="high" min="1" max="100" value="${conf.high}">점 이상</label><label>중 <input type="number" name="mid" min="0" max="99" value="${conf.mid}">점 이상</label></div>
+        <p class="muted">아직 결과를 입력하지 않은 평가지에 적용됩니다. 평가지마다 결과 화면에서 따로 바꿀 수 있습니다.</p></div>
+      <div><button class="btn primary">저장</button></div></form>
+    <section class="card stack"><h2>저장한 반 명단</h2>${rosters.length ? `<ul class="files">${rosters.map((r, i) => `<li><span><b>${esc(r.name)}</b> <span class="muted">${r.students.length}명</span></span>
+      <button type="button" class="btn small danger" data-act="roster-del" data-i="${i}" aria-label="${esc(r.name)} 명단 삭제">삭제</button></li>`).join("")}</ul>` : '<p class="muted">결과 화면에서 출석부를 불러올 때 반 이름을 적으면 여기에 모입니다.</p>'}</section>
+    <section class="card stack"><h2>AI</h2><dl class="facts"><div><dt>상태</dt><dd>${esc(ai.ready ? "준비됨" : ai.message)}</dd></div><div><dt>모델</dt><dd>${esc(ai.model || "-")}</dd></div>
+      <div><dt>실행 위치</dt><dd>${ai.provider === "ollama" ? "이 컴퓨터. 수업자료가 밖으로 나가지 않습니다." : `${esc(ai.host)}. 수업자료의 글이 전송됩니다.`}</dd></div></dl>
+      ${ai.models.length > 1 || (ai.models.length && !ai.ready) ? `<label class="field"><span>생성 방식</span><select id="ai">${ai.ready ? "" : "<option selected disabled>골라 주세요</option>"}${ai.models.map((m) =>
+        `<option value="${esc(m.id)}" ${m.id === ai.model ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select></label>` : ""}</section></div>`;
+  $("#conf").onsubmit = guard(async (e) => {
+    e.preventDefault();
+    const { school, high, mid } = e.target.elements;
+    await api("/settings", "PUT", { school: school.value, high: parseInt(high.value), mid: parseInt(mid.value) });
+    toast("저장했습니다.");
+  });
+  if ($("#ai")) $("#ai").onchange = guard(async (e) => {
+    await api("/model", "PUT", { model: e.target.value });
+    await drawSettings(token);
+    toast("생성 방식을 바꿨습니다. 처음 한 번은 모델을 불러오느라 1~2분 걸릴 수 있습니다.");
+  });
+}
+
+// ── 새 수업 ──
+function showExternal() {
+  $("#external").hidden = !external;
+  $("#external").textContent = `외부 AI를 쓰고 있습니다. 올린 수업자료의 글이 ${external}로 전송됩니다. 외부로 나가면 안 되는 자료는 올리지 마세요.`;
+}
+function drawStart() {
+  document.title = "채움";
+  let files = [];
+  main.innerHTML = `<div class="start"><header><h1>수업자료를 올리면 형성평가를 만듭니다</h1>
+    <p>문항과 해설, 예상 오답, 성취도별 보강 지도안까지 자료에 적힌 내용으로만 만듭니다.</p></header>
+    <form class="card stack">
+      <label class="drop"><b>파일을 끌어다 놓거나 눌러서 고르기</b><span class="muted">PDF, PPTX, HWP, HWPX, DOCX, TXT (파일당 50MB까지)</span>
+        <input type="file" multiple accept=".pdf,.pptx,.docx,.hwp,.hwpx,.txt,.md"></label>
+      <p class="notice" id="external" style="margin:0" hidden></p>
+      <ul class="files" hidden></ul>
+      <label class="field"><span>수업 제목</span><input type="text" name="title" maxlength="100" placeholder="비워 두면 파일 이름을 씁니다"></label>
+      ${gradeField("")}
+      <div class="two">
+        <label class="field"><span>과목</span><input type="text" name="subject" maxlength="40" placeholder="예: 과학"></label>
+        <label class="field"><span>단원 또는 주차</span><input type="text" name="unit" maxlength="40" placeholder="예: 3단원, 5주차"></label></div>
+      <label class="field"><span>학습목표</span><textarea name="objectives" rows="3" placeholder="한 줄에 하나씩 적습니다. 비워 두면 자료를 읽고 제안합니다."></textarea></label>
+      <div><button class="btn primary">수업 만들기</button></div></form></div>`;
+  const form = $("form", main), drop = $(".drop", main), input = $("input[type=file]", main), list = $(".files", main);
+  const grade = wireGrade(form);
+  showExternal();
+  const show = () => {
+    list.hidden = !files.length;
+    list.innerHTML = files.map((f, i) => `<li><span>${esc(f.name)}</span><button type="button" class="btn small" data-i="${i}" aria-label="${esc(f.name)} 빼기">빼기</button></li>`).join("");
+  };
+  const add = (more) => {
+    for (const f of more) if (!files.some((x) => x.name === f.name && x.size === f.size)) files.push(f);
+    show();
+  };
+  input.onchange = () => { add(input.files); input.value = ""; };
+  list.onclick = (e) => { const b = e.target.closest("[data-i]"); if (b) { files.splice(+b.dataset.i, 1); show(); } };
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); add(e.dataTransfer.files); };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!files.length) return toast("수업자료를 하나 이상 골라 주세요.", true);
+    const body = new FormData(form), btn = $("button.primary", form);
+    body.append("grade", grade());
+    files.forEach((f) => body.append("files", f));
+    btn.disabled = true; btn.classList.add("busy"); btn.textContent = "자료 읽는 중";
+    try {
+      const { id } = await api("/lessons", "POST", body);
+      analyze(id);
+      go(id, "source");
+    } catch (err) {
+      toast(err.message, true);
+      btn.disabled = false; btn.classList.remove("busy"); btn.textContent = "수업 만들기";
+    }
+  };
+}
+
+// ── 수업 틀 ──
+function frame(body) {
+  document.title = `${lesson.title} - 채움`;
+  main.innerHTML = `<div class="wrap"><header class="lesson-head"><div>
+      <p class="muted">${esc(about(lesson))}</p><h1>${esc(lesson.title)}</h1></div>
+      ${menu("수업 메뉴", [["edit-lesson", "수업 정보 수정"], ["delete-lesson", "수업 삭제", 'class="danger"']])}</header>
+    <nav class="tabs" aria-label="수업 단계">${TABS.map(([k, name]) =>
+      `<a href="#/${lesson.id}/${k}${k !== "source" && set ? "/" + set.id : ""}" ${k === route.tab ? 'aria-current="page"' : ""}>${name}</a>`).join("")}</nav>
+    <div id="body">${body}</div></div>`;
+}
+const draw = () => ({ source: drawSource, quiz: drawQuiz, result: drawResult, plan: drawPlan })[route.tab]?.();
+// 평가지 제목 줄. 평가지가 여럿일 때만 고르는 칸을 보인다.
+const setHead = (right = "") => `<div class="set-head between"><div><h2>${esc(set.title)}</h2><p class="muted num">${set.items.length}문항, ${set.created.slice(0, 10).replaceAll("-", ".")}</p></div>
+  <div class="row">${lesson.sets.length > 1 ? setPicker() : ""}${right}${menu("평가지 메뉴", [["rename-set", "제목 수정"], ["delete-set", "평가지 삭제", 'class="danger"']])}</div></div>`;
+const setPicker = () => `<select id="pick" aria-label="평가지 고르기">${lesson.sets.map((s) =>
+  `<option value="${s.id}" ${s.id === set.id ? "selected" : ""}>${esc(s.title)} (${s.id === set.id ? set.items.length : s.count}문항)</option>`).join("")}</select>`;
+const noSet = (title, text) => `<div class="empty"><h2>${title}</h2><p>${text}</p><a class="btn primary" href="#/${lesson.id}/source">평가지 만들러 가기</a></div>`;
+
+// ── 자료 ──
+const analyze = (id) => work("analyze" + id, async () => {
+  const typed = lesson?.id === id ? readGoals() : null;
+  const out = await api(`/lessons/${id}/analyze`, "POST");
+  if (lesson?.id !== id) return;
+  const fresh = await api(`/lessons/${id}`);
+  const goals = $("#goals") ? readGoals() : typed;
+  if (goals?.length) fresh.objectives = goals;
+  lesson = fresh;
+  if (out.kept) toast("핵심 개념을 정리했습니다. 적어 둔 학습목표는 그대로 두었습니다.");
+}, () => { if (lesson?.id === id && route.tab === "source") drawSource(); });
+
+const readGoals = () => $$("#goals textarea").map((i) => i.value.trim()).filter(Boolean);
+const saveGoals = guard(async () => {
+  const id = lesson.id, values = readGoals();
+  lesson.objectives = values;
+  await api(`/lessons/${id}`, "PATCH", { objectives: values });
+});
+const goalRow = (value, i) => `<li><b class="num">${i + 1}</b><textarea rows="1" maxlength="200" aria-label="학습목표 ${i + 1}">${esc(value)}</textarea>
+  <button type="button" class="btn small" data-act="goal-del" aria-label="학습목표 ${i + 1} 지우기">지우기</button></li>`;
+let form = { choice: 5, ox: 2, short: 2, essay: 1, mix: "even", variety: true, title: "" }, conceptOn = null;
+
+function drawSource() {
+  const key = "analyze" + lesson.id, waiting = busy.has(key);
+  const goals = lesson.objectives.length ? lesson.objectives : waiting ? [] : [""];
+  frame(`<div class="prep"><div class="stack">
+    <section class="card stack"><div class="between"><h2>학습목표</h2>${lesson.concepts.length || waiting ? "" : button(key, "자료에서 제안받기", "", 'data-act="analyze"', "small")}</div>
+      ${waiting ? '<p class="muted">자료를 읽고 핵심 개념과 학습목표를 정리하고 있습니다.</p>' : ""}
+      <div><ol class="goals" id="goals">${goals.map(goalRow).join("")}</ol>
+      <button type="button" class="btn small" data-act="goal-add">목표 추가</button></div></section>
+    <form class="card stack" id="make"><h2>평가지 만들기</h2>
+      <label class="field"><span>평가지 제목</span><input type="text" name="title" maxlength="100" value="${esc(form.title)}" placeholder="비워 두면 형성평가 ${lesson.sets.length + 1}"></label>
+      <div class="counts">${Object.entries(TYPES).map(([k, name]) => `<label class="field"><span>${name}</span>
+        <input type="number" name="${k}" min="0" max="${k === "essay" ? 10 : 20}" value="${form[k]}" inputmode="numeric"></label>`).join("")}</div>
+      <label class="check"><input type="checkbox" name="variety" ${form.variety ? "checked" : ""}><span>객관식 유형 섞기<small>'옳지 않은 것은?'과 &lt;보기&gt;에서 ㄱ, ㄴ, ㄷ을 모두 고르는 문항을 함께 냅니다.</small></span></label>
+      <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend class="label" style="padding:0;margin-bottom:6px">난이도</legend><div class="mixbar">
+        ${Object.entries(MIXES).map(([k, [name, m]]) => `<label><input type="radio" name="mix" value="${k}" ${form.mix === k ? "checked" : ""}>
+          <span>${name}<small class="num">하${m.하} 중${m.중} 상${m.상}</small></span></label>`).join("")}</div></fieldset>
+      <div class="row"><button class="btn primary ${busy.has("make") ? "busy" : ""}" ${busy.has("make") || waiting ? "disabled" : ""}>문항 만들기</button>
+        <span class="muted num" id="total"></span></div></form></div>
+    <section class="card stack"><h2>수업자료</h2>
+      ${lesson.notice ? `<p class="notice" style="margin:0;white-space:pre-line">${esc(lesson.notice)}</p>` : ""}
+      ${lesson.concepts.length ? `<div class="concepts">${lesson.concepts.map((c, i) => `<button type="button" data-act="concept" data-i="${i}" aria-pressed="${conceptOn === i}">${esc(c.name)}</button>`).join("")}</div>
+        <p class="concept-note muted" id="note">핵심 개념을 누르면 자료에서 찾아 보여줍니다.</p>` : ""}
+      <div class="reader" id="reader" tabindex="0" aria-label="수업자료 본문">${lesson.pages.map((p) => `<section data-page="${p.id}"><span class="muted">${esc(p.file)} ${p.no}${esc(p.unit)}</span><p>${esc(p.text)}</p></section>`).join("")}</div>
+    </section></div>`);
+  if (conceptOn !== null && lesson.concepts[conceptOn]) showConcept(conceptOn, false);
+  const make = $("#make");
+  const read = () => {
+    for (const k of Object.keys(TYPES)) form[k] = Math.max(0, Math.min(k === "essay" ? 10 : 20, parseInt(make.elements[k].value) || 0));
+    form.mix = make.elements.mix.value;
+    form.title = make.elements.title.value;
+    form.variety = make.elements.variety.checked;
+    const n = Object.keys(TYPES).reduce((a, k) => a + form[k], 0);
+    $("#total").textContent = `모두 ${n}문항`;
+    return n;
+  };
+  read();
+  make.oninput = read;
+  $("#goals").onchange = saveGoals;
+  $("#goals").onkeydown = (e) => { if (e.key === "Enter") e.preventDefault(); }; // 목표 하나는 한 줄이다.
+  make.onsubmit = guard(async (e) => {
+    e.preventDefault();
+    const total = read();
+    if (!readGoals().length) return toast("학습목표를 하나 이상 적어 주세요.", true);
+    if (total < 1 || total > 30) return toast("문항은 1개에서 30개까지 만들 수 있습니다.", true);
+    await saveGoals();
+    await work("make", async () => {
+      const { choice, ox, short, essay } = form;
+      const { id } = await api(`/lessons/${lesson.id}/sets`, "POST", { counts: { choice, ox, short, essay }, mix: MIXES[form.mix][1], variety: form.variety, title: form.title });
+      form.title = "";
+      selected = editing = null;
+      go(lesson.id, "quiz", id);
+    }, () => { if (route.tab === "source") drawSource(); });
+  });
+}
+function showConcept(i, scroll = true) {
+  const c = lesson.concepts[i], reader = $("#reader");
+  $$(".concepts button").forEach((b, n) => b.setAttribute("aria-pressed", n === i));
+  $("#note").textContent = c.description;
+  for (const p of lesson.pages) $(`[data-page="${p.id}"] p`, reader).innerHTML = highlight(p.text, [c.name]);
+  const target = $(`[data-page="${c.page_id}"]`, reader), hit = target && ($("mark", target) || target);
+  if (hit && scroll) reader.scrollTop += hit.getBoundingClientRect().top - reader.getBoundingClientRect().top - 50;
+}
+function highlight(text, parts) {
+  const words = parts.filter(Boolean).map((p) => p.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"));
+  if (!words.length) return esc(text);
+  return text.split(new RegExp(`(${words.join("|")})`, "g")).map((s, i) => (i % 2 ? `<mark>${esc(s)}</mark>` : esc(s))).join("");
+}
+
+// ── 문항 ──
+function itemBody(it) {
+  const why = Object.fromEntries(it.misconceptions.map((m) => [m.answer, m.reason]));
+  let answer = "";
+  if (it.type === "choice") answer = `<ol class="choices">${it.choices.map((c, i) => `<li class="${i === it.answer ? "right" : ""}"><i>${i + 1}</i>
+    <span>${esc(c)}${i === it.answer ? "" : why[i + 1] ? `<small>${esc(why[i + 1])}</small>` : ""}</span></li>`).join("")}</ol>`;
+  else if (it.type === "ox") answer = `<div class="ox">${["O", "X"].map((v) => `<i class="${v === it.answer ? "right" : ""}">${v}</i>`).join("")}</div>`;
+  else answer = `<p class="answer">${it.type === "essay" ? "모범답안: " : "정답: "}${esc(it.answer)}${it.accepted.length ? ` <span class="muted">(인정하는 답: ${it.accepted.map(esc).join(", ")})</span>` : ""}</p>`;
+  const wrong = it.type === "choice" ? "" : it.misconceptions.map((m) => `<li>${it.type === "ox" ? "" : `<b>${esc(m.answer)}</b>: `}${esc(m.reason)}</li>`).join("");
+  return `${answer}<dl class="more"><div><dt>해설</dt><dd>${esc(it.explanation)}</dd></div>
+    ${it.rubric.length ? `<div><dt>채점 기준</dt><dd><ul>${it.rubric.map((r) => `<li>${esc(r.criterion)} (${r.points}점)</li>`).join("")}</ul></dd></div>` : ""}
+    ${wrong ? `<div><dt>예상 오답과 까닭</dt><dd><ul>${wrong}</ul></dd></div>` : ""}</dl>`;
+}
+let plain = false; // 문제만 보기
+const blankAnswer = (it) => it.type === "choice" ? `<ol class="choices">${it.choices.map((c, i) => `<li><i>${i + 1}</i><span>${esc(c)}</span></li>`).join("")}</ol>`
+  : it.type === "ox" ? '<div class="ox"><i>O</i><i>X</i></div>' : `<div class="write ${it.type}"></div>`;
+function itemCard(it, i) {
+  if (editing === it.id) return `<article class="item on" data-id="${it.id}"><span class="no num">${i + 1}</span>${editForm(it)}</article>`;
+  if (plain) return `<article class="item" data-id="${it.id}"><span class="no num">${i + 1}</span><div>${questionHtml(it)}${blankAnswer(it)}</div></article>`;
+  const key = "item" + it.id, last = set.items.length - 1, lock = busy.has(key) || set.status === "running";
+  return `<article class="item ${selected === it.id ? "on" : ""}" data-id="${it.id}"><span class="no num">${i + 1}</span><div>
+    <p class="tags"><b>${typeName(it)}</b><span>난이도 ${it.difficulty}</span><span>${esc(it.objective)}</span></p>
+    ${questionHtml(it)}${itemBody(it)}
+    ${it.notes.length ? `<div class="warn"><b>검토 필요</b><ul>${it.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+      <button type="button" class="btn small" data-act="confirm">확인했습니다</button></div>` : ""}
+    <div class="acts"><button type="button" class="btn small" data-act="evidence">근거 보기</button>
+      <button type="button" class="btn small" data-act="edit" ${lock ? "disabled" : ""}>수정</button>
+      ${button(key, "다시 만들기", "만드는 중", `data-act="again" ${set.status === "running" ? "disabled" : ""}`, "small")}
+      ${menu(`${i + 1}번 문항 메뉴`, [["up", "위로 옮기기", i === 0 || lock ? "disabled" : ""], ["down", "아래로 옮기기", i === last || lock ? "disabled" : ""], ["remove", "문항 삭제", `class="danger" ${lock ? "disabled" : ""}`]])}</div></div></article>`;
+}
+function editForm(it) {
+  const answer = it.type === "choice" ? `<div class="stack" style="gap:8px"><span class="label">보기 (정답을 골라 주세요)</span>${it.choices.map((c, i) => `<div class="choice-edit">
+      <input type="radio" name="answer" value="${i}" ${i === it.answer ? "checked" : ""} aria-label="${i + 1}번을 정답으로"><input type="text" name="choice" value="${esc(c)}" aria-label="보기 ${i + 1}"></div>`).join("")}</div>`
+    : it.type === "ox" ? `<div class="row"><span class="label">정답</span>${["O", "X"].map((v) => `<label class="row"><input type="radio" name="answer" value="${v}" ${v === it.answer ? "checked" : ""}>${v}</label>`).join("")}</div>`
+    : `<label class="field"><span>${it.type === "essay" ? "모범답안" : "정답"}</span><textarea name="answer" rows="2">${esc(it.answer)}</textarea></label>
+      ${it.type === "short" ? `<label class="field"><span>인정할 답 (쉼표로 구분)</span><input type="text" name="accepted" value="${esc(it.accepted.join(", "))}"></label>` : ""}`;
+  return `<form class="edit"><label class="field"><span>문항</span><textarea name="question" rows="${it.form === "combo" ? 6 : 3}">${esc(it.question)}</textarea></label>${answer}
+    <label class="field"><span>해설</span><textarea name="explanation" rows="3">${esc(it.explanation)}</textarea></label>
+    ${it.rubric.length ? `<div><span class="label">채점 기준과 배점</span>${it.rubric.map((r) => `<div class="pair rub"><textarea rows="1" aria-label="채점 요소">${esc(r.criterion)}</textarea><input type="number" min="0" max="100" value="${r.points}" aria-label="배점"></div>`).join("")}</div>` : ""}
+    ${it.misconceptions.length ? `<div><span class="label">예상 오답과 까닭</span>${it.misconceptions.map((m) => `<div class="pair ${it.type === "choice" || it.type === "ox" ? "fixed" : "wide"} mis"><input type="text" value="${esc(it.type === "choice" ? m.answer + "번" : m.answer)}" ${it.type === "choice" || it.type === "ox" ? "readonly" : ""} data-key="${esc(m.answer)}" aria-label="오답"><textarea rows="1" aria-label="까닭">${esc(m.reason)}</textarea></div>`).join("")}</div>` : ""}
+    <div class="row"><button class="btn primary">저장</button><button type="button" class="btn" data-act="cancel">취소</button></div></form>`;
+}
+function evidencePane() {
+  const it = set.items.find((x) => x.id === selected);
+  if (!it || plain) return "";
+  const page = lesson.pages.find((p) => p.id === it.source.page_id);
+  return `<aside class="card evidence"><div class="between"><h2 class="num">${set.items.indexOf(it) + 1}번 근거</h2><button type="button" class="btn small" data-act="evidence-close">닫기</button></div>
+    <p class="muted">${esc(it.source.file)} ${it.source.no}${esc(it.source.unit)}</p><p class="text">${highlight(page?.text ?? it.source.quote, it.source.quote.split("\n"))}</p></aside>`;
+}
+function remain() {
+  if (!set.done) return "첫 문항은 모델을 불러오느라 1~2분 더 걸릴 수 있습니다.";
+  const seconds = ((Date.now() - new Date(set.created)) / 1000 / set.done) * (set.total - set.done);
+  return seconds < 60 ? "1분 안에 끝납니다." : `약 ${Math.ceil(seconds / 60)}분 남았습니다.`;
+}
+function drawQuiz() {
+  const kept = $(".evidence")?.scrollTop ?? 0;
+  if (!set) return frame(noSet("아직 평가지가 없습니다", "자료 화면에서 문항 수와 난이도를 정하면 평가지를 만들 수 있습니다."));
+  const running = set.status === "running", check = set.items.filter((it) => it.notes.length).length;
+  frame(`${setHead(set.items.length && !running ? downloads([["student", "시험지(학생용)"], ["teacher", "정답과 해설(교사용)"]]) : "")}
+    ${set.items.length ? `<div class="seg" role="group" aria-label="보기 방식"><button type="button" data-act="view" data-plain="" aria-pressed="${!plain}">해설까지 보기</button><button type="button" data-act="view" data-plain="1" aria-pressed="${plain}">문제만 보기</button></div>` : ""}
+    ${running ? `<div class="progress"><div class="between"><b class="num">${set.total}문항 중 ${set.done}문항을 마쳤습니다</b><button type="button" class="btn small" data-act="stop">멈추기</button></div>
+      <progress max="${set.total}" value="${set.done}" aria-label="문항 생성 진행"></progress><p class="muted">${remain()} 문항마다 자료에서 근거 문장을 정하고, 정답을 가린 채 다시 풀어 확인합니다. 다른 화면을 보고 있어도 계속 만듭니다.</p></div>` : ""}
+    ${!running && set.message ? `<p class="notice">${esc(set.message)}</p>` : ""}
+    ${!running && check ? `<p class="notice"><b class="num">${check}개 문항</b>은 자동 확인에서 걸렸습니다. 문항 아래 표시를 읽고 확인해 주세요.</p>` : ""}
+    ${set.items.length ? `<div class="quiz ${selected && !plain ? "split" : ""}"><div class="stack">${set.items.map(itemCard).join("")}</div>${evidencePane()}</div>` : running ? "" : `<div class="empty"><h2>문항이 없습니다</h2><p>자료 화면에서 다시 만들어 주세요.</p><a class="btn primary" href="#/${lesson.id}/source">자료 화면으로</a></div>`}`);
+  if ($(".evidence")) $(".evidence").scrollTop = kept;
+}
+async function reload() {
+  const id = set.id, next = await api(`/sets/${id}`);
+  if (set?.id !== id) return;
+  next.result = set.result; // 채점표는 이 화면의 것이 최신이다.
+  set = next;
+}
+function poll() {
+  clearTimeout(timer);
+  if (set?.status !== "running") return;
+  const mine = token;
+  timer = setTimeout(async () => {
+    try {
+      const before = set.done + set.status;
+      await reload();
+      if (mine !== token) return;
+      if (before !== set.done + set.status) {
+        if (route.tab === "quiz" && editing === null) drawQuiz();
+        else if (set.status !== "running") draw();
+      }
+    } catch (e) { if (mine === token) toast(e.message, true); }
+    if (mine === token) poll();
+  }, 1200);
+}
+function readEdit(el, it) {
+  const value = (name) => $(`[name="${name}"]`, el)?.value.trim() ?? "";
+  const picked = $("[name=answer]:checked", el)?.value;
+  return {
+    question: value("question"), explanation: value("explanation"),
+    choices: $$("[name=choice]", el).map((i) => i.value.trim()),
+    answer: it.type === "choice" ? Number(picked) : it.type === "ox" ? picked : value("answer"),
+    accepted: value("accepted").split(",").map((s) => s.trim()).filter(Boolean),
+    rubric: $$(".rub", el).map((r) => ({ criterion: r.children[0].value.trim(), points: parseInt(r.children[1].value) || 0 })).filter((r) => r.criterion),
+    misconceptions: $$(".mis", el).map((r) => ({ answer: r.children[0].readOnly ? r.children[0].dataset.key : r.children[0].value.trim(), reason: r.children[1].value.trim() })).filter((m) => m.answer && m.reason),
+  };
+}
+
+// ── 결과 ──
+let rosters = [], draft = { names: "", room: "" }; // 저장한 반 명단과 아직 넣지 않은 입력
+const loadRosters = async () => { rosters = await api("/rosters").catch(() => rosters); }; // 명단을 못 읽어도 채점표는 보여야 한다.
+function addStudents(names) {
+  const have = new Set(set.result.students.map((s) => s.name));
+  const fresh = [...new Set(names)].filter((n) => !have.has(n));
+  if (have.size + fresh.length > 200) { toast("학생은 200명까지 넣을 수 있습니다.", true); return false; }
+  set.result.students.push(...fresh.map((name) => ({ name, marks: {} })));
+  if (fresh.length) saveResult();
+  toast(fresh.length ? `${fresh.length}명을 넣었습니다.${fresh.length < names.length ? " 이미 있는 학생은 건너뛰었습니다." : ""}` : "모두 이미 있는 학생입니다.");
+  return true;
+}
+const readRoster = (file) => work("roster", async () => {
+  const body = new FormData();
+  body.append("file", file);
+  const out = await api("/rosters/read", "POST", body);
+  draft = { names: out.students.join("\n"), room: out.name };
+  toast(`${out.students.length}명을 찾았습니다. 명단을 확인하고 넣어 주세요.`);
+}, () => { if (route.tab === "result" && set) drawResult(); });
+let saveTimer = 0, pendingSave = null;
+function saveResult() {
+  clearTimeout(saveTimer);
+  const id = set.id, data = set.result;
+  pendingSave = guard(async () => { pendingSave = null; await api(`/sets/${id}/result`, "PUT", data); });
+  saveTimer = setTimeout(() => pendingSave?.(), 500);
+}
+const flush = async () => { clearTimeout(saveTimer); await pendingSave?.(); };
+function rate(it) {
+  const marks = set.result.students.map((s) => s.marks[it.id]).filter((m) => m === 0 || m === 1);
+  return marks.length ? Math.round((marks.reduce((a, b) => a + b, 0) / marks.length) * 100) : null;
+}
+function drawResult() {
+  if (!set) return frame(noSet("아직 평가지가 없습니다", "평가지를 만들어 학생들이 푼 뒤 결과를 입력합니다."));
+  const { students, cut } = set.result, items = set.items;
+  const levels = students.map((s) => levelOf(score(s, items), cut));
+  const left = $(".scroll")?.scrollLeft ?? 0;
+  const scores = students.map((s) => score(s, items)).filter((v) => v !== null);
+  frame(`<div class="stack">${setHead()}
+      ${students.length ? `<div class="cut"><label>상 <input type="number" id="high" min="1" max="100" value="${cut.high}">점 이상</label><label>중 <input type="number" id="mid" min="0" max="99" value="${cut.mid}">점 이상</label></div>` : ""}
+    ${students.length && items.length ? `<div class="summary"><div><span class="muted">평균</span> <b class="num">${scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : "-"}</b>점</div>${[...LEVELS].reverse().map((lv) => `<div><span class="level ${lv}">${lv}</span> <b class="num">${levels.filter((x) => x === lv).length}</b>명</div>`).join("")}</div>
+    <div class="scroll" tabindex="0" aria-label="채점표"><table class="grid"><thead><tr><th>학생</th>${items.map((it, i) => `<th class="num" title="${esc(it.question)}">${i + 1}</th>`).join("")}<th>점수</th><th>성취도</th><th></th></tr></thead>
+      <tbody>${students.map((s, r) => `<tr><th title="${esc(s.name)}">${esc(s.name)}</th>${items.map((it, i) => { const m = s.marks[it.id]; return `<td><button type="button" class="mark ${m === 1 ? "ok" : m === 0 ? "no" : ""}" data-act="mark" data-r="${r}" data-item="${it.id}" aria-label="${esc(s.name)} ${i + 1}번 ${m === 1 ? "맞음" : m === 0 ? "틀림" : "채점 전"}">${m === 1 ? "○" : m === 0 ? "✕" : ""}</button></td>`; }).join("")}
+        <td class="num">${score(s, items) ?? "-"}</td><td>${levels[r] ? `<span class="level ${levels[r]}">${levels[r]}</span>` : "-"}</td>
+        <td><button type="button" class="text" data-act="all-right" data-r="${r}">모두 맞음</button> <button type="button" class="text danger" data-act="student-del" data-r="${r}">삭제</button></td></tr>`).join("")}</tbody>
+      <tfoot><tr><th>정답률</th>${items.map((it) => { const v = rate(it); return `<td class="num">${v === null ? "-" : v + "%"}</td>`; }).join("")}<td></td><td></td><td></td></tr></tfoot></table></div>
+    <p class="muted">칸을 누를 때마다 맞음, 틀림, 채점 전 순서로 바뀌고 자동으로 저장됩니다. 학생 이름은 채움 폴더 안에만 저장되며 AI에 보내지 않습니다.</p>` : ""}
+    <form class="card stack" id="add"><div class="between"><h2>학생 명단</h2>
+        <label class="btn pickfile ${busy.has("roster") ? "busy" : students.length || draft.names ? "" : "primary"}">${busy.has("roster") ? "읽는 중" : "출석부 불러오기"}<input type="file" ${busy.has("roster") ? "disabled" : ""} accept=".xlsx,.xlsm,.xls,.csv,.txt,.hwp,.hwpx,.docx,.pdf"></label></div>
+      ${rosters.length ? `<div><span class="label">저장한 반</span><div class="rosters" style="margin-top:6px">${rosters.map((r, i) => `<span><button type="button" data-act="roster-use" data-i="${i}">${esc(r.name)} (${r.students.length}명)</button><button type="button" data-act="roster-del" data-i="${i}" aria-label="${esc(r.name)} 명단 삭제">삭제</button></span>`).join("")}</div></div>` : ""}
+      <label class="field"><span>번호와 이름</span><textarea name="names" rows="${draft.names ? 10 : 4}" placeholder="출석부 파일을 불러오면 여기에 채워집니다. 한 줄에 한 명씩 직접 적거나 엑셀에서 복사해 붙여도 됩니다.">${esc(draft.names)}</textarea></label>
+      <label class="field"><span>반 이름</span><input type="text" name="room" maxlength="40" value="${esc(draft.room)}" placeholder="적어 두면 다음 평가지에서 바로 불러옵니다. 예: 2학년 3반"></label>
+      <div><button class="btn ${draft.names || !students.length ? "primary" : ""}">학생 넣기</button></div></form></div>`);
+  if ($(".scroll")) $(".scroll").scrollLeft = left;
+  const box = $("#add"), { names: area, room } = box.elements;
+  $("input[type=file]", box).onchange = (e) => { if (e.target.files[0]) readRoster(e.target.files[0]); };
+  box.oninput = () => { draft = { names: area.value, room: room.value }; };
+  box.onsubmit = guard(async (e) => {
+    e.preventDefault();
+    const names = area.value.split("\n").map((n) => n.replace(/\s+/g, " ").trim().slice(0, 40)).filter(Boolean), title = room.value.trim();
+    if (!names.length) return toast("이름이나 번호를 적어 주세요.", true);
+    if (!addStudents(names)) return;
+    draft = { names: "", room: "" };
+    if (title) { await api("/rosters", "PUT", { name: title, students: [...new Set(names)] }); await loadRosters(); }
+    if (route.tab === "result" && set) drawResult();
+  });
+  for (const k of ["high", "mid"]) if ($("#" + k)) $("#" + k).onchange = () => {
+    const next = { high: parseInt($("#high").value), mid: parseInt($("#mid").value) };
+    if (!(next.mid >= 0 && next.high <= 100 && next.mid < next.high)) { toast("'상' 기준은 '중' 기준보다 높아야 합니다.", true); return drawResult(); }
+    set.result.cut = next; saveResult(); drawResult();
+  };
+}
+
+// ── 보강 ──
+function drawPlan() {
+  if (!set) return frame(noSet("아직 평가지가 없습니다", "평가지의 문항과 예상 오답을 바탕으로 성취도별 보강 지도안을 만듭니다."));
+  const plan = set.plans[level], key = `plan${set.id}${level}`, { students, cut } = set.result;
+  const who = students.filter((s) => levelOf(score(s, set.items), cut) === level).map((s) => s.name);
+  const can = set.items.length && set.status !== "running";
+  frame(`<div class="stack">${setHead()}<div class="between"><div class="seg" role="group" aria-label="성취도">${LEVELS.map((lv) => `<button type="button" data-act="level" data-level="${lv}" aria-pressed="${lv === level}">성취도 ${lv}</button>`).join("")}</div>
+      ${plan ? `<div class="row">${button(key, "다시 만들기", "만드는 중", 'data-act="plan"')}${downloads([["plan", "지도안(교사용)"], ["tasks", "보강과제(학생용)"]])}</div>` : ""}</div>
+    ${who.length ? `<p><b>대상 학생 ${who.length}명</b> <span class="muted">${who.map(esc).join(", ")}</span></p>` : ""}
+    ${plan ? `<article class="card plan"><section><h2>어디서 막히는가</h2><p>${esc(plan.diagnosis)}</p>${plan.used_result ? '<p class="muted">입력한 학생 결과의 오답률을 반영했습니다.</p>' : ""}</section>
+      <section><h2>다시 다룰 개념</h2><div class="focus">${plan.focus.map((f) => `<div><h3>${esc(f.concept)}</h3><p>${esc(f.explanation)}</p></div>`).join("")}</div></section>
+      <section><h2>수업 순서</h2><ol class="steps">${plan.steps.map((s) => `<li><span class="min num">${s.minutes}분</span><div><h3>${esc(s.title)}</h3><p>${esc(s.activity)}</p><blockquote>${esc(s.teacher_talk)}</blockquote></div></li>`).join("")}</ol></section>
+      <section><h2>보강과제</h2><ol class="tasks">${plan.tasks.map((t, i) => `<li><b class="num">${i + 1}</b><div><p>${esc(t.question)}</p><p class="hint">힌트: ${esc(t.hint)}</p><p class="answer">정답: ${esc(t.answer)}</p>${t.note ? `<p class="warn"><b>검토 필요</b> ${esc(t.note)}</p>` : ""}</div></li>`).join("")}</ol></section></article>`
+      : `<div class="empty"><h2>성취도 '${level}' 학생을 위한 지도안</h2><p>${students.length ? "입력한 결과에서 많이 틀린 문항을 중심으로 만듭니다." : "문항의 예상 오답을 바탕으로 만듭니다. 결과를 먼저 입력하면 실제로 많이 틀린 문항을 반영합니다."}</p>${button(key, "지도안 만들기", "만드는 중", `data-act="plan" ${can ? "" : "disabled"}`, "primary")}</div>`}</div>`);
+}
+
+// ── 동작 ──
+const printQuery = (path, view) => path + new URLSearchParams({ set: set.id, view, ...(view === "plan" || view === "tasks" ? { level } : {}) });
+const acts = {
+  print: (el) => { open(printQuery("/print?", el.dataset.view), "_blank"); },
+  pdf: async (el) => {
+    const url = printQuery(`/api/sets/${set.id}/pdf?`, el.dataset.view);
+    await work("pdf", async () => {
+      const res = await fetch(url).catch(() => { throw new Error("서버에 연결할 수 없습니다. 채움이 실행 중인지 확인해 주세요."); });
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.detail ?? "PDF를 만들지 못했습니다.");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await res.blob());
+      link.download = decodeURIComponent(res.headers.get("Content-Disposition").split("''")[1]);
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      toast(`'${link.download}' 파일을 내려받았습니다.`);
+    }, () => { if (set && editing === null && (route.tab === "quiz" || route.tab === "plan")) draw(); });
+  },
+  "edit-lesson": async () => {
+    const next = await editBox("수업 정보 수정", [["title", "수업 제목", lesson.title, true], ["grade", "학년", lesson.grade], ["subject", "과목", lesson.subject], ["unit", "단원 또는 주차", lesson.unit]]);
+    if (!next) return;
+    if ($("#goals")) await saveGoals();
+    await api(`/lessons/${lesson.id}`, "PATCH", next);
+    Object.assign(lesson, next);
+    draw(); drawSide();
+  },
+  "rename-set": async () => {
+    const next = await editBox("평가지 제목 수정", [["title", "제목", set.title, true]]);
+    if (!next) return;
+    await api(`/sets/${set.id}`, "PATCH", next);
+    set.title = lesson.sets.find((s) => s.id === set.id).title = next.title;
+    draw();
+  },
+  view: (el) => { plain = !!el.dataset.plain; editing = null; drawQuiz(); },
+  "delete-lesson": async () => {
+    if (!await confirmBox("수업 삭제", `'${lesson.title}' 수업을 삭제합니다. ${lesson.sets.length ? `평가지 ${lesson.sets.length}개와 학생 결과도 같이 지워지고 다시 살릴 수 없어요.` : "다시 살릴 수 없어요."}`, "삭제")) return;
+    await api(`/lessons/${lesson.id}`, "DELETE");
+    location.hash = "#/";
+  },
+  analyze: () => analyze(lesson.id),
+  "goal-add": () => {
+    const list = $("#goals");
+    if (list.children.length >= 10) return toast("학습목표는 10개까지 적을 수 있습니다.", true);
+    list.insertAdjacentHTML("beforeend", goalRow("", list.children.length));
+    $("textarea", list.lastElementChild).focus();
+  },
+  "goal-del": async (el) => { el.closest("li").remove(); await saveGoals(); drawSource(); },
+  concept: (el) => { conceptOn = +el.dataset.i; showConcept(conceptOn); },
+  stop: async () => { await api(`/sets/${set.id}/stop`, "POST"); await reload(); drawQuiz(); },
+  "delete-set": async () => {
+    if (!await confirmBox("평가지 삭제", `'${set.title}'의 문항 ${set.items.length}개와 학생 결과, 지도안을 지웁니다. 다시 살릴 수 없어요.`, "삭제")) return;
+    await api(`/sets/${set.id}`, "DELETE");
+    set = null;
+    if (location.hash === `#/${lesson.id}/quiz`) navigate(); else go(lesson.id, "quiz");
+  },
+  evidence: (_el, it) => {
+    selected = it.id; drawQuiz();
+    const pane = $(".evidence");
+    if (getComputedStyle(pane).position === "static") pane.scrollIntoView({ block: "start" });
+    const hit = $("mark", pane);
+    if (hit) pane.scrollTop = hit.offsetTop - 120;
+  },
+  "evidence-close": () => {
+    const id = selected;
+    selected = null; drawQuiz();
+    $(`.item[data-id="${id}"] [data-act=evidence]`)?.focus();
+  },
+  edit: (_el, it) => { editing = it.id; drawQuiz(); $(".edit textarea").focus(); },
+  cancel: () => { editing = null; drawQuiz(); },
+  confirm: async (_el, it) => { await api(`/items/${it.id}/confirm`, "POST"); await reload(); drawQuiz(); },
+  again: async (_el, it) => {
+    if (it.edited && !await confirmBox("문항 다시 만들기", "직접 수정한 문항입니다. 다시 만들면 수정한 내용이 없어져요.", "다시 만들기")) return;
+    const id = set.id;
+    await work("item" + it.id, async () => { await flush(); await api(`/items/${it.id}/regenerate`, "POST"); if (set?.id === id) { set.result.students.forEach((s) => delete s.marks[it.id]); await reload(); } },
+      () => { if (route.tab === "quiz" && set?.id === id && editing === null) drawQuiz(); });
+  },
+  up: (_el, it) => move(it, -1),
+  down: (_el, it) => move(it, 1),
+  remove: async (_el, it) => {
+    if (!await confirmBox("문항 삭제", `${set.items.indexOf(it) + 1}번 문항을 지웁니다. 뒤 문항 번호가 하나씩 당겨져요.`, "삭제")) return;
+    await api(`/items/${it.id}`, "DELETE");
+    if (selected === it.id) selected = null;
+    await reload(); drawQuiz();
+  },
+  mark: (el) => {
+    const marks = set.result.students[+el.dataset.r].marks, id = el.dataset.item;
+    if (marks[id] === 1) marks[id] = 0; else if (marks[id] === 0) delete marks[id]; else marks[id] = 1;
+    saveResult(); drawResult();
+    $(`.mark[data-r="${el.dataset.r}"][data-item="${id}"]`).focus({ preventScroll: true });
+  },
+  "all-right": (el) => { const s = set.result.students[+el.dataset.r]; set.items.forEach((it) => (s.marks[it.id] = 1)); saveResult(); drawResult(); },
+  "student-del": async (el) => {
+    const i = +el.dataset.r;
+    if (!await confirmBox("학생 삭제", `${set.result.students[i].name} 학생과 채점한 내용을 이 평가지에서 뺍니다.`, "삭제")) return;
+    set.result.students.splice(i, 1); saveResult(); drawResult();
+  },
+  "roster-use": (el) => { if (addStudents(rosters[+el.dataset.i].students)) drawResult(); },
+  "roster-del": async (el) => {
+    const { name } = rosters[+el.dataset.i];
+    if (!await confirmBox("명단 삭제", `'${name}' 명단을 지웁니다. 평가지에 이미 넣은 학생은 그대로 남아요.`, "삭제")) return;
+    await api(`/rosters?name=${encodeURIComponent(name)}`, "DELETE");
+    await loadRosters();
+    if (route.id) drawResult(); else await drawSettings(token);
+  },
+  level: (el) => { level = el.dataset.level; drawPlan(); },
+  plan: async () => {
+    const id = set.id, lv = level;
+    await work(`plan${id}${lv}`, async () => {
+      await flush();
+      const plan = await api(`/sets/${id}/plans/${encodeURIComponent(lv)}`, "POST");
+      if (set?.id === id) set.plans[lv] = plan;
+    }, () => { if (route.tab === "plan" && set?.id === id) drawPlan(); });
+  },
+};
+async function move(it, step) {
+  const ids = set.items.map((x) => x.id), i = ids.indexOf(it.id);
+  [ids[i], ids[i + step]] = [ids[i + step], ids[i]];
+  await api(`/sets/${set.id}/order`, "PUT", { ids });
+  await reload(); drawQuiz();
+  $(`.item[data-id="${it.id}"]`).scrollIntoView({ block: "nearest" });
+}
+main.addEventListener("click", guard(async (e) => {
+  const el = e.target.closest("[data-act]");
+  if (!el || el.disabled) return;
+  const id = +el.closest(".item")?.dataset.id;
+  await acts[el.dataset.act](el, set?.items.find((x) => x.id === id));
+}));
+main.addEventListener("submit", guard(async (e) => {
+  if (!e.target.matches(".edit")) return;
+  e.preventDefault();
+  const it = set.items.find((x) => x.id === editing);
+  await api(`/items/${it.id}`, "PUT", readEdit(e.target, it));
+  editing = null;
+  await reload(); drawQuiz();
+  toast("저장했습니다.");
+}));
+main.addEventListener("change", (e) => { if (e.target.id === "pick") go(lesson.id, route.tab, e.target.value); });
+addEventListener("pagehide", () => { if (pendingSave) pendingSave(); });
+
+// ── 이동 ──
+const navigate = guard(async () => {
+  const mine = ++token;
+  clearTimeout(timer);
+  await flush();
+  const [id, tab, setId] = location.hash.replace(/^#\/?/, "").split("/");
+  const old = route;
+  route = { settings: id === "settings", id: +id || null, tab: TABS.some(([k]) => k === tab) ? tab : "source" };
+  if (old.id !== route.id) conceptOn = null;
+  editing = null;
+  drawSide().catch((e) => toast(e.message, true));
+  $("#settings-link").toggleAttribute("aria-current", route.settings);
+  if (!route.id) { lesson = set = null; if (route.settings) await drawSettings(mine); else drawStart(); return; }
+  try {
+    const nextLesson = await api(`/lessons/${route.id}`);
+    if (route.tab === "result") await loadRosters();
+    if (mine !== token) return;
+    const wanted = +setId || (set?.lesson_id === route.id ? set.id : 0);
+    const found = nextLesson.sets.find((s) => s.id === wanted) || nextLesson.sets[0];
+    const nextSet = found ? await api(`/sets/${found.id}`) : null;
+    if (mine !== token) return;
+    if (set?.id !== nextSet?.id) selected = null;
+    lesson = nextLesson; set = nextSet;
+  } catch (e) {
+    if (mine !== token) return;
+    if (e.status === 404) { toast("없어진 수업입니다.", true); location.hash = "#/"; return; }
+    throw e;
+  }
+  draw();
+  if (old.tab !== route.tab || old.id !== route.id) scrollTo(0, 0);
+  poll();
+});
+addEventListener("hashchange", navigate);
+navigate();
+drawModel().catch(() => {});
+setInterval(() => drawModel().catch(() => {}), 30000);

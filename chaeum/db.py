@@ -1,0 +1,105 @@
+"""SQLite 저장소. 구조가 자주 바뀌는 내용은 JSON 칸에 담는다."""
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
+
+from . import config
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS lesson(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
+  grade TEXT NOT NULL DEFAULT '', objectives TEXT NOT NULL DEFAULT '[]',
+  concepts TEXT NOT NULL DEFAULT '[]', created TEXT NOT NULL, notice TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS page(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, lesson_id INTEGER NOT NULL REFERENCES lesson(id) ON DELETE CASCADE,
+  file TEXT NOT NULL, no INTEGER NOT NULL, unit TEXT NOT NULL, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS qset(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, lesson_id INTEGER NOT NULL REFERENCES lesson(id) ON DELETE CASCADE,
+  title TEXT NOT NULL, status TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+  total INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS item(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, set_id INTEGER NOT NULL REFERENCES qset(id) ON DELETE CASCADE,
+  pos INTEGER NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS plan(
+  set_id INTEGER NOT NULL REFERENCES qset(id) ON DELETE CASCADE, level TEXT NOT NULL,
+  data TEXT NOT NULL, PRIMARY KEY(set_id, level));
+CREATE TABLE IF NOT EXISTS result(
+  set_id INTEGER PRIMARY KEY REFERENCES qset(id) ON DELETE CASCADE, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS roster(
+  name TEXT PRIMARY KEY, students TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS page_lesson ON page(lesson_id);
+CREATE INDEX IF NOT EXISTS item_set ON item(set_id);
+"""
+
+
+def now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def dumps(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+@contextmanager
+def connect():
+    con = sqlite3.connect(config.DATA_DIR / "chaeum.db", timeout=15)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    try:
+        with con:
+            yield con
+    finally:
+        con.close()
+
+
+def init() -> None:
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with connect() as con:
+        con.executescript(SCHEMA)
+        have = [r["name"] for r in con.execute("PRAGMA table_info(lesson)")]
+        for column in ("notice", "unit"):  # 나중에 생긴 칸
+            if column not in have:
+                con.execute(f"ALTER TABLE lesson ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        # 생성 도중 서버가 꺼진 평가지는 만들어진 문항까지만 남긴다.
+        con.execute("UPDATE qset SET status='stopped', message='서버가 꺼져 생성이 중단되었습니다.' "
+                    "WHERE status='running'")
+
+
+def settings(con) -> dict:
+    saved = {r["key"]: json.loads(r["value"]) for r in con.execute("SELECT * FROM setting")}
+    return {"school": "", "high": 80, "mid": 50, **saved}
+
+
+def lesson(con, lesson_id: int) -> dict | None:
+    row = con.execute("SELECT * FROM lesson WHERE id=?", (lesson_id,)).fetchone()
+    if not row:
+        return None
+    out = dict(row)
+    out["objectives"] = json.loads(out["objectives"])
+    out["concepts"] = json.loads(out["concepts"])
+    return out
+
+
+def pages(con, lesson_id: int) -> list[dict]:
+    return [dict(r) for r in con.execute("SELECT * FROM page WHERE lesson_id=? ORDER BY id", (lesson_id,))]
+
+
+def items(con, set_id: int) -> list[dict]:
+    rows = con.execute("SELECT * FROM item WHERE set_id=? ORDER BY pos, id", (set_id,))
+    return [{**json.loads(r["data"]), "id": r["id"], "pos": r["pos"]} for r in rows]
+
+
+def full_set(con, set_id: int) -> dict | None:
+    row = con.execute("SELECT * FROM qset WHERE id=?", (set_id,)).fetchone()
+    if not row:
+        return None
+    out = dict(row)
+    out["items"] = items(con, set_id)
+    out["plans"] = {r["level"]: json.loads(r["data"])
+                    for r in con.execute("SELECT * FROM plan WHERE set_id=?", (set_id,))}
+    res = con.execute("SELECT data FROM result WHERE set_id=?", (set_id,)).fetchone()
+    base = settings(con)
+    out["result"] = json.loads(res["data"]) if res else {"students": [], "cut": {"high": base["high"], "mid": base["mid"]}}
+    return out

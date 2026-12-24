@@ -1,0 +1,509 @@
+"""웹 서버와 API."""
+import json
+import re
+import threading
+from contextlib import asynccontextmanager
+from pathlib import PurePath
+from typing import Annotated, Literal
+from urllib.parse import quote, urlencode
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import config, db, generate, llm, pdf, roster
+from .extract import ExtractError, extract
+from .retrieval import Index
+
+Level = Literal["하", "중", "상"]
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    db.init()
+    yield
+
+
+app = FastAPI(title="채움", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def no_stale_files(request, call_next):
+    """프로그램을 고친 뒤에도 브라우저가 옛 화면을 쓰지 않도록 매번 바뀌었는지 묻게 한다."""
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+@app.exception_handler(llm.LLMError)
+def llm_error(_request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=502)
+
+
+def _need(value, what: str):
+    if not value:
+        raise HTTPException(404, f"{what}을(를) 찾을 수 없습니다.")
+    return value
+
+
+def _objectives(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(v.strip()[:200] for v in values if v.strip()))[:10]
+
+
+@app.get("/api/status")
+def status():
+    return llm.status()
+
+
+class ModelPick(BaseModel):
+    model: str
+
+
+@app.put("/api/model")
+def pick_model(body: ModelPick):
+    llm.pick_model(body.model)
+    return llm.status()
+
+
+class Settings(BaseModel):
+    school: str = Field("", max_length=40)
+    high: int = Field(80, ge=1, le=100)
+    mid: int = Field(50, ge=0, le=99)
+
+
+@app.get("/api/settings")
+def get_settings():
+    with db.connect() as con:
+        return db.settings(con)
+
+
+@app.put("/api/settings")
+def save_settings(body: Settings):
+    if body.mid >= body.high:
+        raise HTTPException(422, "'상' 기준은 '중' 기준보다 높아야 합니다.")
+    with db.connect() as con:
+        con.executemany("INSERT INTO setting(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        [(k, db.dumps(v.strip() if isinstance(v, str) else v)) for k, v in body.model_dump().items()])
+        return db.settings(con)
+
+
+# ── 수업 ────────────────────────────────────────────────
+
+@app.get("/api/lessons")
+def lessons():
+    with db.connect() as con:
+        return [dict(r) for r in con.execute(
+            "SELECT id, title, subject, grade, unit, created FROM lesson ORDER BY id DESC")]
+
+
+@app.post("/api/lessons")
+def create_lesson(files: list[UploadFile] = File(...), title: str = Form(""), subject: str = Form(""),
+                  grade: str = Form(""), unit: str = Form(""), objectives: str = Form("")):
+    pages, notices = [], []
+    for file in files:
+        data = file.file.read(config.MAX_FILE_MB * 1024 * 1024 + 1)
+        name = PurePath(file.filename or "자료").name
+        if len(data) > config.MAX_FILE_MB * 1024 * 1024:
+            raise HTTPException(413, f"{name} 파일이 {config.MAX_FILE_MB}MB를 넘습니다.")
+        try:
+            found, notice = extract(name, data)
+        except ExtractError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        pages += found
+        notices += [notice] if notice else []
+    title = title.strip()[:100] or PurePath(pages[0]["file"]).stem[:100]
+    with db.connect() as con:
+        lesson_id = con.execute(
+            "INSERT INTO lesson(title, subject, grade, unit, objectives, created, notice) VALUES(?,?,?,?,?,?,?)",
+            (title, subject.strip()[:40], grade.strip()[:40], unit.strip()[:40],
+             db.dumps(_objectives(objectives.splitlines())), db.now(), "\n".join(notices))).lastrowid
+        con.executemany("INSERT INTO page(lesson_id, file, no, unit, text) VALUES(?,?,?,?,?)",
+                        [(lesson_id, p["file"], p["no"], p["unit"], p["text"]) for p in pages])
+    return {"id": lesson_id}
+
+
+@app.get("/api/lessons/{lesson_id}")
+def get_lesson(lesson_id: int):
+    with db.connect() as con:
+        lesson = _need(db.lesson(con, lesson_id), "수업")
+        lesson["pages"] = db.pages(con, lesson_id)
+        lesson["sets"] = [dict(r) for r in con.execute(
+            "SELECT s.*, (SELECT COUNT(*) FROM item WHERE set_id=s.id) AS count "
+            "FROM qset s WHERE lesson_id=? ORDER BY id DESC", (lesson_id,))]
+        return lesson
+
+
+class LessonEdit(BaseModel):
+    title: str | None = Field(None, min_length=1, max_length=100)
+    grade: str | None = Field(None, max_length=40)
+    subject: str | None = Field(None, max_length=40)
+    unit: str | None = Field(None, max_length=40)
+    objectives: list[str] | None = None
+
+
+@app.patch("/api/lessons/{lesson_id}")
+def edit_lesson(lesson_id: int, body: LessonEdit):
+    with db.connect() as con:
+        _need(db.lesson(con, lesson_id), "수업")
+        for column in ("title", "grade", "subject", "unit"):
+            value = getattr(body, column)
+            if value is not None and (value.strip() or column != "title"):
+                con.execute(f"UPDATE lesson SET {column}=? WHERE id=?", (value.strip(), lesson_id))
+        if body.objectives is not None:
+            con.execute("UPDATE lesson SET objectives=? WHERE id=?",
+                        (db.dumps(_objectives(body.objectives)), lesson_id))
+        return db.lesson(con, lesson_id)
+
+
+@app.delete("/api/lessons/{lesson_id}")
+def delete_lesson(lesson_id: int):
+    with db.connect() as con:
+        con.execute("DELETE FROM lesson WHERE id=?", (lesson_id,))
+    return {"ok": True}
+
+
+@app.post("/api/lessons/{lesson_id}/analyze")
+def analyze(lesson_id: int):
+    with db.connect() as con:
+        lesson = _need(db.lesson(con, lesson_id), "수업")
+        pages = db.pages(con, lesson_id)
+    out = generate.analyze(lesson, pages)
+    with db.connect() as con:
+        # 교사가 직접 적은 목표가 있으면 그대로 두고, 제안만 돌려준다.
+        current = _need(db.lesson(con, lesson_id), "수업")["objectives"]
+        con.execute("UPDATE lesson SET concepts=?, objectives=? WHERE id=?",
+                    (db.dumps(out["concepts"]), db.dumps(current or out["objectives"]), lesson_id))
+    return {**out, "kept": bool(current)}
+
+
+# ── 평가지 ──────────────────────────────────────────────
+
+class Counts(BaseModel):
+    choice: int = Field(0, ge=0, le=20)
+    ox: int = Field(0, ge=0, le=20)
+    short: int = Field(0, ge=0, le=20)
+    essay: int = Field(0, ge=0, le=10)
+
+
+class SetRequest(BaseModel):
+    counts: Counts
+    mix: dict[Level, int]
+    title: str = Field("", max_length=100)
+    variety: bool = False  # 객관식에 부정형과 합답형을 섞는다.
+
+
+def _run(set_id: int, lesson: dict, pages: list[dict], slots: list[dict]) -> None:
+    failed, message, status = 0, "", "done"
+    try:
+        index, previous = Index(pages), []
+        for pos, slot in enumerate(slots):
+            with db.connect() as con:
+                row = con.execute("SELECT status FROM qset WHERE id=?", (set_id,)).fetchone()
+            if not row or row["status"] != "running":
+                return  # 삭제되었거나 교사가 멈췄다.
+            try:
+                item = generate.make_item(index, lesson, slot, previous)
+            except llm.LLMError as exc:
+                failed, message = failed + 1, str(exc)
+                if failed >= 2 and not previous:
+                    raise
+                item = None
+            except (KeyError, TypeError, ValueError, AttributeError):
+                # 모델이 형식에 맞지 않는 답을 준 문항만 건너뛴다. 나머지는 계속 만든다.
+                failed, item = failed + 1, None
+            with db.connect() as con:
+                if not con.execute("SELECT 1 FROM qset WHERE id=?", (set_id,)).fetchone():
+                    return
+                if item:
+                    previous.append(item)
+                    con.execute("INSERT INTO item(set_id, pos, data) VALUES(?,?,?)", (set_id, pos, db.dumps(item)))
+                con.execute("UPDATE qset SET done=done+1 WHERE id=?", (set_id,))
+        message = f"{failed}개 문항은 만들지 못했습니다." if failed else ""
+        if not previous:
+            status, message = "failed", "모델의 답이 형식에 맞지 않아 문항을 만들지 못했습니다. 다시 시도하거나 생성 방식을 바꿔 주세요."
+    except llm.LLMError as exc:
+        status, message = "failed", str(exc)
+    except Exception as exc:  # 배경 작업의 오류가 '생성 중'으로 남지 않게 한다.
+        status, message = "failed", f"생성 중 오류가 났습니다: {exc}"
+    with db.connect() as con:
+        con.execute("UPDATE qset SET status=?, message=? WHERE id=? AND status='running'", (status, message, set_id))
+
+
+@app.post("/api/lessons/{lesson_id}/sets")
+def create_set(lesson_id: int, body: SetRequest):
+    counts = body.counts.model_dump()
+    total = sum(counts.values())
+    if not 1 <= total <= 30:
+        raise HTTPException(422, "문항은 1개에서 30개까지 만들 수 있습니다.")
+    if min(body.mix.values(), default=0) < 0 or sum(body.mix.values()) <= 0:
+        raise HTTPException(422, "난이도 비율을 하나 이상 정해 주세요.")
+    ready = llm.status()
+    if not ready["ready"]:
+        raise HTTPException(503, ready["message"])
+    with db.connect() as con:
+        lesson = _need(db.lesson(con, lesson_id), "수업")
+        if not lesson["objectives"]:
+            raise HTTPException(422, "학습목표를 하나 이상 적어 주세요.")
+        pages = db.pages(con, lesson_id)
+        number = con.execute("SELECT COUNT(*) FROM qset WHERE lesson_id=?", (lesson_id,)).fetchone()[0] + 1
+        set_id = con.execute(
+            "INSERT INTO qset(lesson_id, title, status, total, created) VALUES(?,?,?,?,?)",
+            (lesson_id, body.title.strip() or f"형성평가 {number}", "running", total, db.now())).lastrowid
+    slots = generate.make_slots(lesson["objectives"], counts, body.mix, body.variety)
+    threading.Thread(target=_run, args=(set_id, lesson, pages, slots), daemon=True).start()
+    return {"id": set_id}
+
+
+@app.get("/api/sets/{set_id}")
+def get_set(set_id: int):
+    with db.connect() as con:
+        out = _need(db.full_set(con, set_id), "평가지")
+        lesson = db.lesson(con, out["lesson_id"])
+        out["school"] = db.settings(con)["school"]
+        out["lesson"] = {k: lesson[k] for k in ("id", "title", "subject", "grade", "unit")}
+        return out
+
+
+class SetEdit(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+
+
+@app.patch("/api/sets/{set_id}")
+def rename_set(set_id: int, body: SetEdit):
+    if not body.title.strip():
+        raise HTTPException(422, "제목을 적어 주세요.")
+    with db.connect() as con:
+        con.execute("UPDATE qset SET title=? WHERE id=?", (body.title.strip(), set_id))
+    return {"ok": True}
+
+
+@app.post("/api/sets/{set_id}/stop")
+def stop_set(set_id: int):
+    with db.connect() as con:
+        con.execute("UPDATE qset SET status='stopped', message='생성을 멈췄습니다.' "
+                    "WHERE id=? AND status='running'", (set_id,))
+    return {"ok": True}
+
+
+@app.delete("/api/sets/{set_id}")
+def delete_set(set_id: int):
+    with db.connect() as con:
+        con.execute("DELETE FROM qset WHERE id=?", (set_id,))
+    return {"ok": True}
+
+
+# ── 문항 ────────────────────────────────────────────────
+
+class Rubric(BaseModel):
+    criterion: str = Field(max_length=300)
+    points: int = Field(ge=0, le=100)
+
+
+class Misconception(BaseModel):
+    answer: str = Field(max_length=300)
+    reason: str = Field(max_length=500)
+
+
+class ItemEdit(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    choices: list[str] = Field(default_factory=list, max_length=5)
+    answer: int | str
+    accepted: list[str] = Field(default_factory=list, max_length=10)
+    explanation: str = Field("", max_length=3000)
+    rubric: list[Rubric] = Field(default_factory=list, max_length=10)
+    misconceptions: list[Misconception] = Field(default_factory=list, max_length=10)
+
+
+def _item_row(con, item_id: int):
+    return _need(con.execute("SELECT * FROM item WHERE id=?", (item_id,)).fetchone(), "문항")
+
+
+@app.put("/api/items/{item_id}")
+def edit_item(item_id: int, body: ItemEdit):
+    with db.connect() as con:
+        data = json.loads(_item_row(con, item_id)["data"])
+        if data["type"] == "choice":
+            if len(body.choices) < 2 or not all(c.strip() for c in body.choices):
+                raise HTTPException(422, "보기를 모두 채워 주세요.")
+            if not isinstance(body.answer, int) or not 0 <= body.answer < len(body.choices):
+                raise HTTPException(422, "정답 보기를 골라 주세요.")
+        elif data["type"] == "ox" and body.answer not in ("O", "X"):
+            raise HTTPException(422, "정답은 O 또는 X 입니다.")
+        elif not str(body.answer).strip():
+            raise HTTPException(422, "정답을 적어 주세요.")
+        data.update(body.model_dump())
+        data["notes"] = []  # 교사가 확인하고 고친 문항이다.
+        data["edited"] = True
+        con.execute("UPDATE item SET data=? WHERE id=?", (db.dumps(data), item_id))
+    return {"ok": True}
+
+
+@app.post("/api/items/{item_id}/confirm")
+def confirm_item(item_id: int):
+    with db.connect() as con:
+        data = json.loads(_item_row(con, item_id)["data"])
+        data["notes"] = []
+        con.execute("UPDATE item SET data=? WHERE id=?", (db.dumps(data), item_id))
+    return {"ok": True}
+
+
+@app.post("/api/items/{item_id}/regenerate")
+def regenerate_item(item_id: int):
+    with db.connect() as con:
+        row = _item_row(con, item_id)
+        old = json.loads(row["data"])
+        lesson_id = con.execute("SELECT lesson_id FROM qset WHERE id=?", (row["set_id"],)).fetchone()[0]
+        lesson, pages = db.lesson(con, lesson_id), db.pages(con, lesson_id)
+        previous = db.items(con, row["set_id"])
+    slot = {"type": old["type"], "difficulty": old["difficulty"], "objective": old["objective"],
+            "form": old.get("form", "basic")}
+    item = generate.make_item(Index(pages), lesson, slot, previous)
+    with db.connect() as con:
+        _item_row(con, item_id)
+        con.execute("UPDATE item SET data=? WHERE id=?", (db.dumps(item), item_id))
+        # 문항이 바뀌면 예전 채점 기록은 맞지 않는다.
+        res = con.execute("SELECT data FROM result WHERE set_id=?", (row["set_id"],)).fetchone()
+        if res:
+            data = json.loads(res["data"])
+            for student in data["students"]:
+                student["marks"].pop(str(item_id), None)
+            con.execute("UPDATE result SET data=? WHERE set_id=?", (db.dumps(data), row["set_id"]))
+    return {"ok": True}
+
+
+@app.delete("/api/items/{item_id}")
+def delete_item(item_id: int):
+    with db.connect() as con:
+        con.execute("DELETE FROM item WHERE id=?", (item_id,))
+    return {"ok": True}
+
+
+class Order(BaseModel):
+    ids: list[int]
+
+
+@app.put("/api/sets/{set_id}/order")
+def reorder(set_id: int, body: Order):
+    with db.connect() as con:
+        if sorted(body.ids) != sorted(it["id"] for it in db.items(con, set_id)):
+            raise HTTPException(409, "문항 목록이 바뀌었습니다. 새로고침해 주세요.")
+        con.executemany("UPDATE item SET pos=? WHERE id=?", [(pos, i) for pos, i in enumerate(body.ids)])
+    return {"ok": True}
+
+
+# ── 결과와 보강 ─────────────────────────────────────────
+
+class Student(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    marks: dict[str, Literal[0, 1]] = Field(default_factory=dict)
+
+
+class Cut(BaseModel):
+    high: int = Field(80, ge=1, le=100)
+    mid: int = Field(50, ge=0, le=99)
+
+
+class Result(BaseModel):
+    students: list[Student] = Field(max_length=200)
+    cut: Cut = Field(default_factory=Cut)
+
+
+@app.put("/api/sets/{set_id}/result")
+def save_result(set_id: int, body: Result):
+    if body.cut.mid >= body.cut.high:
+        raise HTTPException(422, "'상' 기준은 '중' 기준보다 높아야 합니다.")
+    with db.connect() as con:
+        _need(con.execute("SELECT id FROM qset WHERE id=?", (set_id,)).fetchone(), "평가지")
+        con.execute("INSERT INTO result(set_id, data) VALUES(?,?) "
+                    "ON CONFLICT(set_id) DO UPDATE SET data=excluded.data", (set_id, db.dumps(body.model_dump())))
+    return {"ok": True}
+
+
+class Roster(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    students: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/rosters/read")
+def read_roster(file: UploadFile = File(...)):
+    """출석부에서 명단만 뽑아 돌려준다. 교사가 확인한 뒤에 저장한다."""
+    data = file.file.read(config.MAX_FILE_MB * 1024 * 1024 + 1)
+    if len(data) > config.MAX_FILE_MB * 1024 * 1024:
+        raise HTTPException(413, f"파일이 {config.MAX_FILE_MB}MB를 넘습니다.")
+    name = PurePath(file.filename or "출석부").name
+    try:
+        return {"name": PurePath(name).stem[:40], "students": roster.read(name, data)}
+    except ExtractError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/rosters")
+def rosters():
+    with db.connect() as con:
+        return [{"name": r["name"], "students": json.loads(r["students"])}
+                for r in con.execute("SELECT * FROM roster ORDER BY name")]
+
+
+@app.put("/api/rosters")
+def save_roster(body: Roster):
+    with db.connect() as con:
+        con.execute("INSERT INTO roster(name, students) VALUES(?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET students=excluded.students", (body.name.strip(), db.dumps(body.students)))
+    return {"ok": True}
+
+
+@app.delete("/api/rosters")
+def delete_roster(name: str):
+    with db.connect() as con:
+        con.execute("DELETE FROM roster WHERE name=?", (name,))
+    return {"ok": True}
+
+
+@app.post("/api/sets/{set_id}/plans/{level}")
+def create_plan(set_id: int, level: Level):
+    with db.connect() as con:
+        qset = _need(db.full_set(con, set_id), "평가지")
+        lesson, pages = db.lesson(con, qset["lesson_id"]), db.pages(con, qset["lesson_id"])
+    if not qset["items"]:
+        raise HTTPException(422, "문항이 있어야 지도안을 만들 수 있습니다.")
+    plan = generate.make_plan(Index(pages), lesson, qset["items"], level, qset["result"])
+    with db.connect() as con:
+        _need(con.execute("SELECT id FROM qset WHERE id=?", (set_id,)).fetchone(), "평가지")
+        con.execute("INSERT INTO plan(set_id, level, data) VALUES(?,?,?) "
+                    "ON CONFLICT(set_id, level) DO UPDATE SET data=excluded.data", (set_id, level, db.dumps(plan)))
+    return plan
+
+
+PDF_NAMES = {"student": "시험지", "teacher": "정답과 해설", "plan": "보강 지도안", "tasks": "보강과제"}
+
+
+@app.get("/api/sets/{set_id}/pdf")
+def download_pdf(request: Request, set_id: int, view: Literal["student", "teacher", "plan", "tasks"], level: Level | None = None):
+    with db.connect() as con:
+        qset = _need(db.full_set(con, set_id), "평가지")
+        lesson = db.lesson(con, qset["lesson_id"])
+    by_level = view in ("plan", "tasks")
+    if not qset["items"] or by_level and level not in qset["plans"]:
+        raise HTTPException(422, "내려받을 내용이 없습니다. 먼저 만들어 주세요.")
+    query = urlencode({"set": set_id, "view": view, **({"level": level} if by_level else {})})
+    try:
+        data = pdf.render(f"http://127.0.0.1:{request.scope['server'][1]}/print?{query}")
+    except pdf.PdfError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    name = f"{lesson['title']} {qset['title']} {PDF_NAMES[view]}" + (f" 성취도 {level}" if by_level else "")
+    name = re.sub(r'[\\/:*?"<>|\s]+', " ", name).strip() + ".pdf"
+    return Response(data, media_type="application/pdf", headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
+
+
+@app.get("/")
+def home():
+    return FileResponse(config.WEB_DIR / "index.html")
+
+
+@app.get("/print")
+def print_page():
+    return FileResponse(config.WEB_DIR / "print.html")
+
+
+app.mount("/", StaticFiles(directory=config.WEB_DIR), name="web")
