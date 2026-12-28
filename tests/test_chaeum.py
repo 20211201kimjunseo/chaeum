@@ -707,6 +707,25 @@ class QualityTest(unittest.TestCase):
         self.assertEqual((chat.call_count, plan["focus"][0]["explanation"]), (2, fine))
         self.assertIn("요약값", plan["steps"][0]["teacher_talk"])
 
+    def test_worksheet_text_is_not_teacher_talk(self):
+        copied = "[확인 문제 1] 두 변수는 인과관계인가?\n정답 및 해설: 상관관계."
+        fine = "점들이 어떤 모양인지 함께 살펴봐요."
+        plan = {"focus": [], "steps": [{"title": "t", "activity": "a", "teacher_talk": copied}, {"title": "t", "activity": "a", "teacher_talk": fine}]}
+        with patch.object(generate.llm, "chat_json", return_value={"text": "숫자가 같아도 그림은 달라요."}) as chat:
+            generate._voice(plan, "자료")
+        self.assertEqual((chat.call_count, [s["teacher_talk"] for s in plan["steps"]]), (1, ["숫자가 같아도 그림은 달라요.", fine]))
+        with patch.object(generate.llm, "chat_json", return_value={"results": [{"check": "c", "verdict": "고쳐야 함", "fixed": copied}] * 2}):
+            generate._proofread(plan, "자료")
+        self.assertEqual(plan["steps"][1]["teacher_talk"], fine)
+
+    def test_tasks_with_same_answer_are_remade(self):
+        a, b = ({"question": q, "hint": "h", "answer": "상관관계"} for q in ("함께 변하는 관계의 이름을 쓰시오.", "같이 오르내리는 관계의 이름을 쓰시오."))
+        new = {"question": "막대의 길이가 뜻하는 것을 쓰시오.", "hint": "h", "answer": "값의 크기"}
+        with patch.object(generate, "_check_tasks", side_effect=lambda t, s: [""] * len(t)), \
+                patch.object(generate.llm, "chat_json", return_value={"tasks": [new]}) as chat:
+            out = generate._sound_tasks([a, b], "", "")
+        self.assertEqual((chat.call_count, [t["answer"] for t in out]), (1, ["상관관계", "값의 크기"]))
+
     def test_near_copy_of_used_sentence_is_skipped(self):
         text = "극단값이 있을 때는 평균 대신 중앙값을 선택한다.\n극단값이 있을 때는 평균 대신 중앙값을 골라 쓴다.\n상자그림의 가운데 선은 중앙값을 나타내는 선이다.\n정답 및 해설: 중앙값을 쓰는 것이 알맞다."
         index = Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": text}])

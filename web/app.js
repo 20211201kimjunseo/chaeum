@@ -609,7 +609,7 @@ function drawPlan() {
       <section><h2>다시 다룰 개념</h2><div class="focus">${plan.focus.map((f) => `<div><h3>${esc(f.concept)}</h3><p>${esc(f.explanation)}</p></div>`).join("")}</div></section>
       <section><h2>수업 순서</h2><ol class="steps">${plan.steps.map((s) => `<li><span class="min num">${s.minutes}분</span><div><h3>${esc(s.title)}</h3><p>${esc(s.activity)}</p><blockquote>${esc(s.teacher_talk)}</blockquote></div></li>`).join("")}</ol></section>
       <section><h2>보강과제</h2><ol class="tasks">${plan.tasks.map((t, i) => `<li><b class="num">${i + 1}</b><div><p>${esc(t.question)}</p><p class="hint">힌트: ${esc(t.hint)}</p><p class="answer">정답: ${esc(t.answer)}</p>${t.note ? `<p class="warn"><b>검토 필요</b> ${esc(t.note)}</p>` : ""}</div></li>`).join("")}</ol></section></article>`
-      : `<div class="empty"><h2>성취도 '${level}' 학생을 위한 지도안</h2><p>${students.length ? "많이 틀린 문항을 중심으로 만듭니다." : "예상 오답을 바탕으로 만듭니다."}${busy.has(key) ? " 3분쯤 걸립니다." : ""}</p>${button(key, "지도안 만들기", "만드는 중", `data-act="plan" ${can ? "" : "disabled"}`, "primary")}</div>`}</div>`);
+      : `<div class="empty"><h2>성취도 '${level}' 학생을 위한 지도안</h2><p>${students.length ? "많이 틀린 문항을 중심으로 만듭니다." : "예상 오답을 바탕으로 만듭니다."}${busy.has(key) ? " 보통 4분, 길면 8분쯤 걸립니다." : ""}</p>${button(key, "지도안 만들기", "만드는 중", `data-act="plan" ${can ? "" : "disabled"}`, "primary")}</div>`}</div>`);
 }
 
 // ── 동작 ──

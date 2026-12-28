@@ -831,6 +831,9 @@ def _sound_tasks(tasks: list[dict], source: str, context: str) -> list[dict]:
         blanks = [i for i, t in enumerate(tasks) if BLANK.search(t["question"])]
         for i in blanks[1:] if attempt < 2 else []:  # 용어 빈칸만 셋이면 이해했는지 알 수 없다.
             gaps[i] = gaps[i] or "빈칸 채우기가 이미 있음. 직접 계산하거나, 사례를 보고 판단하거나, 까닭을 한 문장으로 쓰는 문제여야 함"
+        for i, t in enumerate(tasks):
+            if not numbers(t["answer"]) and any(same_answer(t["answer"], u["answer"]) for u in tasks[:i]):
+                gaps[i] = gaps[i] or "앞의 과제와 정답이 같음. 다른 내용을 물어야 함"
         bad = [i for i, gap in enumerate(gaps) if gap]
         if not bad or attempt == 3:
             break
@@ -842,6 +845,20 @@ def _sound_tasks(tasks: list[dict], source: str, context: str) -> list[dict]:
         for i, task in zip(bad, fresh):
             tasks[i] = task
     return [{**t, "note": gap} for t, gap in zip(tasks, gaps)]
+
+
+WORKSHEET = re.compile(r"^\s*\[|정답\s*(?:및|과|:)|해설\s*:|(?:확인|연습)\s*문제\s*\d")
+
+
+def _voice(plan: dict, source: str) -> None:
+    """교사가 할 말 자리에 자료의 확인 문제나 정답지가 옮겨졌으면 그 활동에 맞는 말로 다시 쓴다."""
+    for step in plan["steps"]:
+        for attempt in range(2):
+            if not WORKSHEET.search(step["teacher_talk"]):
+                break
+            step["teacher_talk"] = _tidy(llm.chat_json(SYSTEM, f"{source}\n\n[활동] {step['title']}\n{step['activity']}\n\n"
+                "이 활동에서 교사가 학생에게 소리 내어 할 말을 text 에 해요체로 서너 문장 쓴다. 활동에 나온 사례를 설명한다. "
+                "자료의 확인 문제나 정답, 해설을 옮기지 않는다.", _obj(text=STR), temperature=0.3 * attempt))["text"]
 
 
 def _sound_numbers(plan: dict, source: str) -> None:
@@ -861,7 +878,7 @@ def _sound_numbers(plan: dict, source: str) -> None:
                                     "교사의 말을 text 에 다시 쓴다. 전하려는 개념과 말투, 길이는 그대로 두고 예시만 바꾼다. "
                                     "값을 새로 지어내지 않는다. 자료에 나온 사례와 값을 쓰거나, 마땅한 값이 없으면 수 없이 설명한다.",
                                     _obj(text=STR), temperature=0)["text"])
-        if len(fresh) >= len(box[key]) * 0.5:
+        if len(fresh) >= len(box[key]) * 0.5 and not WORKSHEET.search(fresh):
             log.info("지도안 예시 고침\n  전: %s\n  후: %s", box[key], fresh)
             box[key] = fresh
 
@@ -878,7 +895,7 @@ def _proofread(plan: dict, source: str) -> None:
                         temperature=0)["results"]
     for (box, key), g in zip(spots, got):
         fixed = re.sub(r"^\[\d+\]\s*", "", _tidy(g.get("fixed", "")))
-        if g["verdict"] == "고쳐야 함" and len(fixed) >= len(box[key]) * 0.5:
+        if g["verdict"] == "고쳐야 함" and len(fixed) >= len(box[key]) * 0.5 and not WORKSHEET.search(fixed):
             log.info("지도안 고침: %s\n  전: %s\n  후: %s", g.get("check", ""), box[key], fixed)
             old, new = (re.findall(r"\d[\d,.]*\d|\d", t) for t in (box[key], fixed))
             gone, came = set(old) - set(new), set(new) - set(old)
@@ -922,6 +939,7 @@ def make_plan(index: Index, lesson: dict, items: list[dict], level: str, result:
         raise llm.LLMError("지도안이 완성되지 않았습니다. 다시 시도해 주세요.")
     for step in plan["steps"]:
         step["title"] = re.sub(r"^\s*(?:\d+\s*단계|\d+[.)])\s*[:.]?\s*", "", step["title"]) or step["title"]
+    _voice(plan, source)
     _sound_numbers(plan, source)
     _proofread(plan, source)
     plan["tasks"] = _sound_tasks(plan["tasks"], source, context)
