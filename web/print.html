@@ -63,6 +63,7 @@ section li, section .f { margin-bottom: 9px; break-inside: avoid; }
 .sheet .item { grid-template-columns: 7mm minmax(0, 1fr); margin: 0; padding-bottom: 26px; }
 .sheet .item > b { font-size: 11pt; line-height: 1.6; }
 .sheet .q { font-weight: 500; }
+.worth { font-weight: 500; font-size: .95em; white-space: nowrap; }
 .sheet .choices li { grid-template-columns: 6mm minmax(0, 1fr); padding: 1px 0; }
 .choices.n5, .choices.n3, .choices.n2 { display: grid; grid-template-columns: repeat(5, 1fr); }
 .choices.n3 { grid-template-columns: repeat(3, 1fr); }
@@ -81,26 +82,26 @@ section li, section .f { margin-bottom: 9px; break-inside: avoid; }
 <div class="bar"><button type="button" onclick="print()">인쇄하기</button></div>
 <main class="paper" id="paper"></main>
 <script type="module">
-import { typeName, questionHtml, esc, api, answerText } from "/common.js";
+import { typeName, questionHtml, esc, api, answerText, showsPoints, total } from "/common.js";
 const query = new URLSearchParams(location.search), view = query.get("view"), level = query.get("level");
 const paper = document.getElementById("paper");
 const head = (set, title, right) => `<header><h1>${esc(title)}</h1><div class="meta"><span>${esc([set.school, set.lesson.grade, set.lesson.subject, set.lesson.unit, set.lesson.title].filter(Boolean).join(" "))}</span><span>${right}</span></div></header>`;
 const NAME = "____학년 ____반 ____번 &nbsp;이름 ______________";
 const mark = (i) => String.fromCharCode(0x2460 + i);
 
-function student(it, i) {
+function student(it, i, items) {
   // 짧은 보기는 실제 시험지처럼 한 줄에 여럿 놓는다.
   const longest = Math.max(0, ...it.choices.map((c) => c.length)), across = longest <= 3 ? 5 : longest <= 6 ? 3 : longest <= 11 ? 2 : 1;
   const body = it.type === "choice" ? `<ol class="choices n${across}">${it.choices.map((c, n) => `<li><span>${mark(n)}</span><span>${esc(c)}</span></li>`).join("")}</ol>`
     : it.type === "ox" ? '<p class="blank ox">( &nbsp;O&nbsp; , &nbsp;X&nbsp; )</p>'
     : it.type === "short" ? '<p class="blank">답: <i></i></p>' : '<div class="lines"><i></i><i></i><i></i><i></i></div>';
-  return `<div class="item"><b>${i + 1}.</b><div>${questionHtml(it)}${body}</div></div>`;
+  return `<div class="item"><b>${i + 1}.</b><div>${questionHtml(it, showsPoints(items))}${body}</div></div>`;
 }
 // 시험지: A4 를 두 단으로 나누고 문항이 중간에 잘리지 않게 채운다.
 async function exam(set) {
   const { school, grade, subject, unit, title } = { school: set.school, ...set.lesson };
   const top = `<div class="top"><p>${esc([school, grade].filter(Boolean).join(" "))}</p><h1>${esc(set.title)}</h1><p>${esc([title, unit].filter(Boolean).join(" "))}</p></div>
-    <table class="who"><tr><th>과목</th><td>${esc(subject)}</td><th>반 / 번호</th><td class="slash">/</td><th>이름</th><td></td><th>점수</th><td></td></tr></table>`;
+    <table class="who"><tr><th>과목</th><td>${esc(subject)}</td><th>반 / 번호</th><td class="slash">/</td><th>이름</th><td></td><th>점수</th><td class="slash">${showsPoints(set.items) ? `/ ${total(set.items)}` : ""}</td></tr></table>`;
   const later = `<div class="again"><b>${esc(set.title)}</b><span>${esc(subject || title)}</span></div>`;
   document.head.insertAdjacentHTML("beforeend", "<style>@page { margin: 0; }</style>");
   paper.className = "sheets";
@@ -129,7 +130,7 @@ async function exam(set) {
 }
 function teacher(it, i) {
   const wrong = it.misconceptions.map((m) => `<li>${it.type === "choice" ? mark(+m.answer - 1) : it.type === "ox" ? esc(m.answer) : `<b>${esc(m.answer.replace(/\.$/, ""))}</b>:`} ${esc(m.reason)}</li>`).join("");
-  return `<div class="item"><b>${i + 1}</b><div><p class="small">[${typeName(it)}, 난이도 ${it.difficulty}] ${esc(it.objective)}</p>${questionHtml(it)}
+  return `<div class="item"><b>${i + 1}</b><div><p class="small">[${typeName(it)}, 난이도 ${it.difficulty}, ${it.points}점] ${esc(it.objective)}</p>${questionHtml(it)}
     ${it.type === "choice" ? `<ol class="choices">${it.choices.map((c, n) => `<li class="${n === it.answer ? "right" : ""}"><span>${mark(n)}</span><span>${esc(c)}</span></li>`).join("")}</ol>` : ""}
     <p class="note right">${it.type === "essay" ? "모범답안" : "정답"}: ${esc(answerText(it))}${it.accepted.length ? ` (인정하는 답: ${it.accepted.map(esc).join(", ")})` : ""}</p>
     ${it.explanation ? `<p class="note"><b>해설</b> ${esc(it.explanation)}</p>` : ""}

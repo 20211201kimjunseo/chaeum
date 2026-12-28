@@ -4,7 +4,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 
-from . import config
+from . import config, points
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lesson(
@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS page(
 CREATE TABLE IF NOT EXISTS qset(
   id INTEGER PRIMARY KEY AUTOINCREMENT, lesson_id INTEGER NOT NULL REFERENCES lesson(id) ON DELETE CASCADE,
   title TEXT NOT NULL, status TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
-  total INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '');
+  total INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
+  leaks TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS item(
   id INTEGER PRIMARY KEY AUTOINCREMENT, set_id INTEGER NOT NULL REFERENCES qset(id) ON DELETE CASCADE,
   pos INTEGER NOT NULL, data TEXT NOT NULL);
@@ -67,7 +68,7 @@ def init() -> None:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as con:
         con.executescript(SCHEMA)
-        for table, column in (("lesson", "notice"), ("lesson", "unit"), ("qset", "scope")):  # 나중에 생긴 칸
+        for table, column in (("lesson", "notice"), ("lesson", "unit"), ("qset", "scope"), ("qset", "leaks")):  # 나중에 생긴 칸
             if column not in [r["name"] for r in con.execute(f"PRAGMA table_info({table})")]:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         # 생성 도중 서버가 꺼진 평가지는 만들어진 문항까지만 남긴다.
@@ -104,7 +105,22 @@ def scoped(pages: list[dict], scope: str) -> list[dict]:
 
 def items(con, set_id: int) -> list[dict]:
     rows = con.execute("SELECT * FROM item WHERE set_id=? ORDER BY pos, id", (set_id,))
-    return [{**json.loads(r["data"]), "id": r["id"], "pos": r["pos"]} for r in rows]
+    out = []
+    for r in rows:
+        data = json.loads(r["data"])
+        # pointed 는 교사가 배점을 정했다는 표시다. 정하지 않은 시험지에는 배점을 적지 않는다.
+        out.append({**data, "id": r["id"], "pos": r["pos"], "points": points.of(data), "pointed": bool(data.get("points"))})
+    return out
+
+
+def leaks(row, items: list[dict]) -> dict:
+    """시험지 검사에서 찾은 것 가운데 지금 문항에도 맞는 것만 문항 번호 대신 id 로 돌려준다."""
+    from . import leak
+    saved = json.loads(row["leaks"] or '{"seen": [], "found": []}')
+    now = {leak.stamp(it): it["id"] for it in items}
+    return {"checked": set(now) <= set(saved["seen"]),
+            "found": [{"giver": now[f["giver"]], "target": now[f["target"]], "clue": f["clue"]}
+                      for f in saved["found"] if f["giver"] in now and f["target"] in now]}
 
 
 def full_set(con, set_id: int) -> dict | None:
@@ -114,6 +130,7 @@ def full_set(con, set_id: int) -> dict | None:
         return None
     out = dict(row)
     out["items"] = items(con, set_id)
+    out["leaks"] = leaks(row, out["items"])
     out["plans"] = {r["level"]: json.loads(r["data"])
                     for r in con.execute("SELECT * FROM plan WHERE set_id=?", (set_id,))}
     res = con.execute("SELECT data FROM result WHERE set_id=?", (set_id,)).fetchone()

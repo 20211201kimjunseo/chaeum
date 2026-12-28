@@ -534,6 +534,15 @@ def _again(index: Index, item: dict, previous: list[dict]) -> str:
     return "앞의 문항과 같은 내용을 묻습니다." if got["verdict"] == "같은 사실" else ""
 
 
+LEAK = "앞의 문항과 정답이 서로 드러납니다. 앞의 문항에 나오지 않은 내용을 묻습니다."
+
+
+def _told(item: dict, previous: list[dict]) -> str:
+    """앞 문항의 글에 이 문항의 정답이 나오거나, 이 문항의 글이 앞 문항의 정답을 알려 주는지 본다."""
+    from . import leak
+    return LEAK if leak.check([*previous, item], {leak.stamp(it) for it in previous}) else ""
+
+
 def _goal(item: dict, lesson: dict, wanted: str) -> str:
     """다 만든 문항이 실제로 재는 학습목표. 목표별 정답률이 어긋나지 않게 배정한 목표와 다르면 바꾸어 단다."""
     goals = lesson.get("objectives") or []
@@ -674,6 +683,7 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
             notes.append(last_error)
         rest = [it for it in previous if it.get("id") is None or it.get("id") != slot.get("replaces")]
         for check in (lambda: _again(index, {**item, "type": kind}, rest),
+                      lambda: _told({**item, "type": kind}, rest),
                       lambda: _judge(item, source) if form != "basic" else _solve(kind, item, source) if kind != "essay" else "",
                       lambda: _logic({**item, "type": kind}, source) if form == "basic" else "",
                       lambda: _enough(item) if form == "basic" and kind != "essay" else "",
@@ -701,6 +711,7 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
         if last_error.startswith("문항에 적힌 내용만으로는"):
             last_error += " → 빠진 값과 규칙을 자료에서 찾아 question 앞부분에 모두 적는다."
     if best:
+        best["notes"] = [n for n in best["notes"] if n != LEAK]  # 시험지 전체를 검사할 때 어느 문항인지까지 알린다.
         best["objective"] = _goal(best, lesson, slot["objective"])
         doubt = _doubt(best, lesson)  # 자료가 그런 것이라 다시 만들지 않고 알리기만 한다.
         if doubt:

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from chaeum import db, exam, generate, llm, roster  # noqa: E402
+from chaeum import db, exam, generate, leak, llm, points, roster  # noqa: E402
 from chaeum.extract import SEAM, ExtractError, _drop_page_numbers, _math, _mend, clean, extract, split_text, unwrap  # noqa: E402
 from chaeum.main import app  # noqa: E402
 from chaeum.retrieval import Index, _complete, _sentences, same_answer, similar  # noqa: E402
@@ -777,6 +777,95 @@ class ExamTest(unittest.TestCase):
         self.assertEqual(r.status_code, status, r.text)
         return c if start else r.json()
 
+    def test_points(self):
+        self.assertEqual([it["points"] for it in self.state()["items"]], [5, 5, 5, 5])
+        self.assertFalse(any(it["pointed"] for it in self.state()["items"]))
+        url, ids = self.url + "/points", self.ids
+        self.assertEqual(self.t.put(url, json={"points": {ids[0]: 10}}).status_code, 409)
+        self.assertEqual(self.t.put(url, json={"points": dict(zip(ids, (0, 1, 1, 1)))}).status_code, 422)
+        self.assertEqual(self.t.put(url, json={"points": dict(zip(ids, (20, 20, 20, 40)))}).status_code, 200)
+        essay = self.state()["items"][3]
+        self.assertEqual((essay["points"], [r["points"] for r in essay["rubric"]]), (40, [40]))
+        marks = dict(zip(ids, (1, 1, 0, 0.5)))
+        self.t.put(self.url + "/result", json={"students": [{"name": "가", "marks": marks}]})
+        from chaeum import report
+        self.assertEqual(report.score(marks, self.state()["items"]), 60)
+        self.assertIsNone(report.score({ids[0]: 1}, self.state()["items"]))
+        # 정답이나 설명만 고치면 배점은 그대로 남는다.
+        self.t.put(f"/api/items/{ids[0]}", json={**self.ITEMS[0], "explanation": "잎의 세포에 있다."})
+        self.assertEqual(self.state()["items"][0]["points"], 20)
+        self.t.put(f"/api/items/{ids[3]}", json={**self.ITEMS[3], "rubric": [{"criterion": "기공", "points": 6}, {"criterion": "수증기", "points": 4}]})
+        self.assertEqual(self.state()["items"][3]["points"], 10)
+        self.open()
+        self.assertEqual(self.t.put(url, json={"points": dict.fromkeys(ids, 5)}).status_code, 409)
+
+    def test_points_split(self):
+        for before, total in (((3, 2), 10), ((1, 1, 1), 10), ((2, 2, 1), 7), ((3, 2), 1)):
+            item = {"type": "essay", "rubric": [{"points": n} for n in before]}
+            points.put(item, total)
+            self.assertEqual((sum(r["points"] for r in item["rubric"]), points.of(item)), (total, total))
+
+    def test_student_sees_grading(self):
+        """채점이 남은 동안에는 점수를 낼 수 없고, 채점하면 학생 화면이 받는 내용도 바뀐다."""
+        code = self.open()
+        c = self.enter(code, "20241 김하늘")
+        self.assertTrue(all("points" in it and "answer" not in it for it in c.get("/api/exam").json()["items"]))
+        c.post("/api/submit", json=self.answers("1", "O", "엽록소", "기공으로 나간다."))
+        self.t.post(self.url + "/exam/close")
+        self.assertNotIn(self.ids[3], c.get("/api/exam").json()["marks"])
+        result = self.state()["result"]
+        next(s for s in result["students"] if s["name"] == "20241 김하늘")["marks"][self.ids[3]] = 0.6
+        self.t.put(self.url + "/result", json=result)
+        self.assertEqual(c.get("/api/exam").json()["marks"][self.ids[3]], 0.6)
+
+    def test_regrade_after_new_answer(self):
+        c = self.enter(self.open(), "20241 김하늘")
+        c.post("/api/submit", json=self.answers("1", "O", "엽록소", ""))
+        self.t.post(self.url + "/exam/close")
+        mark = lambda: next(s for s in self.state()["result"]["students"] if s["name"] == "20241 김하늘")["marks"].get(self.ids[2])
+        self.state()
+        self.assertEqual(mark(), 1)
+        self.t.put(f"/api/items/{self.ids[2]}", json={**self.ITEMS[2], "answer": "카로틴", "accepted": []})
+        self.assertIsNone(mark())
+        self.t.put(f"/api/items/{self.ids[2]}", json={**self.ITEMS[2], "answer": "카로틴", "accepted": ["엽록소"]})
+        self.assertEqual(mark(), 1)
+
+    def test_leak_flow(self):
+        """찾은 것을 두 문항의 id 로 알리고, 문항을 고치면 사라지며, 새 짝만 다시 묻는다."""
+        self.assertTrue(self.state()["leaks"]["checked"] is False)
+        a, b = self.state()["items"][:2]
+        found = [{"giver": leak.stamp(b), "target": leak.stamp(a), "clue": "빛"}]
+        with patch.object(leak, "check", lambda items, known: found):
+            got = self.t.post(self.url + "/check").json()
+        self.assertEqual(got, {"checked": True, "found": [{"giver": b["id"], "target": a["id"], "clue": "빛"}]})
+        self.t.post(self.url + "/leaks/ok", json={"giver": b["id"], "target": a["id"]})
+        self.assertEqual(self.state()["leaks"], {"checked": True, "found": []})
+        with patch.object(leak, "check", lambda items, known: found):
+            self.t.post(self.url + "/check")
+        self.t.put(f"/api/items/{b['id']}", json={**self.ITEMS[1], "question": "광합성에는 물이 필요하다."})
+        self.assertEqual(self.state()["leaks"], {"checked": False, "found": []})
+
+    def test_leak_pairs(self):
+        giver = {"type": "ox", "question": "엽록소는 초록색 색소이다.", "choices": [], "answer": "O"}
+        target = {"type": "short", "question": "엽록체에 있는 초록색 물질은?", "choices": [], "answer": "엽록소"}
+        self.assertEqual(leak.closeness(giver, target), 1.0)
+        self.assertEqual(leak.closeness({**giver, "answer": "X"}, target), 0.0)
+        # 낱말만 같고 다른 것을 묻는 문항은 단서가 아니다.
+        self.assertEqual(leak.closeness({**giver, "question": "엽록소는 뿌리에 많다."}, {**target, "question": "빛을 받아들이는 물질은?"}), 0.0)
+        with patch.object(llm, "chat_json", side_effect=AssertionError):  # 질문이 정답을 그대로 말하면 모델에게 묻지 않는다.
+            self.assertEqual(len(leak.check([giver, target], set())), 1)
+        giver = {**giver, "type": "choice", "question": "초록색을 띠는 것은?", "choices": ["엽록소는 초록색 색소이다.", "물"], "answer": 0}
+        asked = []
+        def says(_s, user, *a, **k):
+            asked.append(user)
+            return {"results": [{"clue": "엽록소는 초록색 색소이다.", "verdict": "알려줌"}]}
+        with patch.object(llm, "chat_json", says):
+            self.assertEqual([f["giver"] for f in leak.check([giver, target], set())], [leak.stamp(giver)])
+            self.assertEqual(leak.check([giver, target], {leak.stamp(giver), leak.stamp(target)}), [])
+        self.assertEqual(len(asked), 1)
+        with patch.object(llm, "chat_json", lambda *a, **k: {"results": [{"clue": "글에 없는 말을 지어냄", "verdict": "알려줌"}]}):
+            self.assertEqual(leak.check([giver, target], set()), [])
+
     def answers(self, *values):
         return {"answers": dict(zip(self.ids, values))}
 
@@ -1023,8 +1112,10 @@ class ApiTest(unittest.TestCase):
             from openpyxl import load_workbook
             first, second = load_workbook(io.BytesIO(c.get(url).content)).worksheets
             rows = list(first.values)
-            self.assertEqual(rows[1], ("=1 가온", "X", "O", "O", None, 67, "중"))
-            self.assertEqual(rows[3][:3], ("정답률", 0, 1))
+            self.assertEqual(rows[1], ("=1 가온", "X", "O", "O", None, None, "채점 중", None))  # 한 문항을 아직 채점하지 않았다.
+            self.assertEqual(rows[2][-3:], (None, None, None))
+            self.assertEqual(rows[3][:6], ("배점", 5, 5, 5, 5, 20))
+            self.assertEqual(rows[4][:3], ("정답률", 0, 1))
             self.assertEqual((first["A2"].data_type, second["E5"].data_type), ("s", "s"))
             c.delete(f"/api/lessons/{lid}")
 

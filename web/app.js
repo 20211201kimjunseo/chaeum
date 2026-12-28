@@ -1,4 +1,4 @@
-import { TYPES, LEVELS, typeName, questionHtml, esc, api, score, levelOf } from "/common.js";
+import { TYPES, LEVELS, typeName, questionHtml, esc, api, score, levelOf, total, ungraded, earned } from "/common.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -340,14 +340,22 @@ function itemCard(it, i) {
   if (plain) return `<article class="item" data-id="${it.id}"><span class="no num">${i + 1}</span><div>${questionHtml(it)}${blankAnswer(it)}</div></article>`;
   const key = "item" + it.id, last = set.items.length - 1, lock = busy.has(key) || set.status === "running";
   return `<article class="item ${selected === it.id ? "on" : ""}" data-id="${it.id}"><span class="no num">${i + 1}</span><div>
-    <p class="tags"><b>${typeName(it)}</b><span>난이도 ${it.difficulty}</span><span>${esc(it.objective)}</span></p>
+    <p class="tags"><b>${typeName(it)}</b><span class="num">${it.points}점</span><span>난이도 ${it.difficulty}</span><span>${esc(it.objective)}</span></p>
     ${questionHtml(it)}${itemBody(it)}
     ${it.notes.length ? `<div class="warn"><b>검토 필요</b><ul>${it.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
-      <button type="button" class="btn small" data-act="confirm">확인했습니다</button></div>` : ""}
+      <button type="button" class="btn small" data-act="confirm">확인했습니다</button></div>` : ""}${leakNote(it)}
     <div class="acts">${it.source.quote ? '<button type="button" class="btn small" data-act="evidence">근거 보기</button>' : ""}
       <button type="button" class="btn small" data-act="edit" ${lock ? "disabled" : ""}>수정</button>
       ${it.source.quote && button(key, "다시 만들기", "만드는 중", `data-act="again" ${set.status === "running" ? "disabled" : ""}`, "small")}
       ${menu(`${i + 1}번 문항 메뉴`, [["up", "위로 옮기기", i === 0 || lock ? "disabled" : ""], ["down", "아래로 옮기기", i === last || lock ? "disabled" : ""], ["remove", "문항 삭제", `class="danger" ${lock ? "disabled" : ""}`]])}</div></div></article>`;
+}
+// 다른 문항의 글에 정답이 나오면 두 문항 모두에 알린다.
+const noOf = (id) => set.items.findIndex((x) => x.id === id) + 1;
+function leakNote(it) {
+  const mine = set.leaks.found.filter((f) => f.target === it.id), gives = set.leaks.found.filter((f) => f.giver === it.id);
+  return mine.map((f) => `<div class="warn"><b>정답이 드러남</b><p>${noOf(f.giver)}번 문항에 이 문항의 정답이 나옵니다: ‘${esc(f.clue)}’</p>
+      <button type="button" class="btn small" data-act="leak-ok" data-giver="${f.giver}">그대로 두기</button></div>`).join("")
+    + (gives.length ? `<p class="gives-note">이 문항이 ${gives.map((f) => `${noOf(f.target)}번`).join(", ")}의 정답을 알려 줍니다.</p>` : "");
 }
 function editForm(it) {
   const answer = it.type === "choice" ? `<div class="stack" style="gap:8px"><span class="label">보기 (정답을 골라 주세요)</span>${it.choices.map((c, i) => `<div class="choice-edit">
@@ -359,6 +367,7 @@ function editForm(it) {
     <label class="field"><span>해설</span><textarea name="explanation" rows="3">${esc(it.explanation)}</textarea></label>
     ${it.rubric.length ? `<div><span class="label">채점 기준과 배점</span>${it.rubric.map((r) => `<div class="pair rub"><textarea rows="1" aria-label="채점 요소">${esc(r.criterion)}</textarea><input type="number" min="0" max="100" value="${r.points}" aria-label="배점"></div>`).join("")}</div>` : ""}
     ${it.misconceptions.length ? `<div><span class="label">예상 오답과 까닭</span>${it.misconceptions.map((m) => `<div class="pair ${it.type === "choice" || it.type === "ox" ? "fixed" : "wide"} mis"><input type="text" value="${esc(it.type === "choice" ? m.answer + "번" : m.answer)}" ${it.type === "choice" || it.type === "ox" ? "readonly" : ""} data-key="${esc(m.answer)}" aria-label="오답"><textarea rows="1" aria-label="까닭">${esc(m.reason)}</textarea></div>`).join("")}</div>` : ""}
+    ${it.type === "essay" && it.rubric.length ? "" : `<label class="field narrow"><span>배점</span><input type="number" name="points" min="1" max="100" value="${it.points ?? 5}"></label>`}
     <div class="row"><button class="btn primary">저장</button><button type="button" class="btn" data-act="cancel">취소</button></div></form>`;
 }
 function evidencePane() {
@@ -376,12 +385,13 @@ function remain() {
 function drawQuiz() {
   const kept = $(".evidence")?.scrollTop ?? 0;
   if (!set) return frame(noSet("아직 평가지가 없습니다", "문항 수와 난이도를 정해 만들어 보세요."));
-  const running = set.status === "running", check = set.items.filter((it) => it.notes.length).length;
+  const running = set.status === "running", check = set.items.filter((it) => it.notes.length || set.leaks.found.some((f) => f.target === it.id)).length;
   frame(`${setHead(set.items.length && !running ? downloads([["student", "시험지(학생용)"], ["teacher", "정답과 해설(교사용)"]]) : "")}
-    ${set.items.length ? `<div class="seg" role="group" aria-label="보기 방식"><button type="button" data-act="view" data-plain="" aria-pressed="${!plain}">해설까지 보기</button><button type="button" data-act="view" data-plain="1" aria-pressed="${plain}">문제만 보기</button></div>` : ""}
+    ${set.items.length ? `<div class="between tools"><div class="seg" role="group" aria-label="보기 방식"><button type="button" data-act="view" data-plain="" aria-pressed="${!plain}">해설까지 보기</button><button type="button" data-act="view" data-plain="1" aria-pressed="${plain}">문제만 보기</button></div>${running ? "" : `<button type="button" class="btn" data-act="points">배점 <b class="num">총 ${total(set.items)}점</b></button>`}</div>` : ""}
     ${running ? `<div class="progress"><div class="between"><b class="num">${set.total}문항 중 ${set.done}문항을 마쳤습니다</b><button type="button" class="btn small" data-act="stop">멈추기</button></div>
-      <progress max="${set.total}" value="${set.done}" aria-label="문항 생성 진행"></progress><p class="muted">${remain()}</p></div>` : ""}
+      <progress max="${set.total}" value="${set.done}" aria-label="문항 생성 진행"></progress><p class="muted">${set.done >= set.total ? "정답이 드러나는 문항이 있는지 살피는 중입니다." : remain()}</p></div>` : ""}
     ${!running && set.message ? `<p class="notice">${esc(set.message)}</p>` : ""}
+    ${!running && set.items.length > 1 && !set.leaks.checked ? `<div class="notice between"><span>한 문항이 다른 문항의 정답을 알려 주는지 아직 검사하지 않았습니다.</span>${button("check", "검사하기", "검사하는 중", 'data-act="check"', "small")}</div>` : ""}
     ${!running && check ? `<p class="notice"><b class="num">${check}개 문항</b>은 검토가 필요합니다.</p>` : ""}
     ${set.items.length ? `<div class="quiz ${selected && !plain ? "split" : ""}"><div class="stack">${set.items.map(itemCard).join("")}${draftItem ? `<article class="item on" data-id="0"><span class="no num">${set.items.length + 1}</span>${editForm(draftItem)}</article>` : running || plain ? "" : `<div>${button("add", "문항 추가", "문항 만드는 중", 'data-act="add"')}</div>`}</div>${evidencePane()}</div>` : running ? "" : `<div class="empty"><h2>문항이 없습니다</h2><p>자료 화면에서 다시 만들어 주세요.</p><a class="btn primary" href="#/${lesson.id}/source">자료 화면으로</a></div>`}`);
   if ($(".evidence")) $(".evidence").scrollTop = kept;
@@ -415,6 +425,7 @@ function readEdit(el, it) {
   const picked = $("[name=answer]:checked", el)?.value;
   return {
     question: value("question"), explanation: value("explanation"),
+    ...($("[name=points]", el) && (it.pointed || +value("points") !== (it.points ?? 5)) ? { points: Math.max(1, Math.min(100, parseInt(value("points")) || 5)) } : {}),
     choices: $$("[name=choice]", el).map((i) => i.value.trim()),
     answer: it.type === "choice" ? Number(picked) : it.type === "ox" ? picked : value("answer"),
     accepted: value("accepted").split(",").map((s) => s.trim()).filter(Boolean),
@@ -450,6 +461,8 @@ function saveResult() {
   saveTimer = setTimeout(() => pendingSave?.(), 500);
 }
 const flush = async () => { clearTimeout(saveTimer); await pendingSave?.(); };
+// 채점을 시작한 학생 가운데 이 문항만 아직인 학생이 있으면 정답률이 바뀔 수 있다.
+const pending = (it) => set.result.students.some((s) => set.items.some((x) => typeof s.marks[x.id] === "number") && typeof s.marks[it.id] !== "number");
 function rate(it) {
   const marks = set.result.students.map((s) => s.marks[it.id]).filter((m) => typeof m === "number");
   return marks.length ? Math.round((marks.reduce((a, b) => a + b, 0) / marks.length) * 100) : null;
@@ -459,11 +472,11 @@ function goalRates() {
   const goals = new Map();
   for (const it of set.items) if (it.objective) goals.set(it.objective, [...(goals.get(it.objective) ?? []), it]);
   const rows = [...goals].map(([name, items]) => {
-    const marks = items.flatMap((it) => set.result.students.map((s) => s.marks[it.id])).filter((m) => typeof m === "number");
-    return { name, no: items.map((it) => set.items.indexOf(it) + 1), rate: marks.length ? Math.round((marks.reduce((a, b) => a + b, 0) / marks.length) * 100) : null };
+    const marks = items.flatMap((it) => set.result.students.map((s) => [s.marks[it.id], it.points])).filter(([m]) => typeof m === "number");
+    return { name, late: items.some(pending), no: items.map((it) => set.items.indexOf(it) + 1), rate: marks.length ? Math.round((marks.reduce((a, [m, p]) => a + m * p, 0) / marks.reduce((a, [, p]) => a + p, 0)) * 100) : null };
   }).filter((r) => r.rate !== null).sort((a, b) => a.rate - b.rate);
   if (rows.length < 2) return "";
-  return `<section class="card stack"><h2>학습목표별 정답률</h2><ul class="rates">${rows.map((r) => `<li><span>${esc(r.name)} <small class="muted num">${r.no.join(", ")}번</small></span><i aria-hidden="true"><i style="width:${r.rate}%"></i></i><b class="num">${r.rate}%</b></li>`).join("")}</ul></section>`;
+  return `<section class="card stack"><h2>학습목표별 정답률</h2><ul class="rates">${rows.map((r) => `<li><span>${esc(r.name)} <small class="muted num">${r.no.join(", ")}번</small></span><i aria-hidden="true"><i style="width:${r.late ? 0 : r.rate}%"></i></i>${r.late ? '<span class="muted">채점 중</span>' : `<b class="num">${r.rate}%</b>`}</li>`).join("")}</ul></section>`;
 }
 // 컴퓨터 시험. 학생은 시험 코드와 이름으로 들어온다.
 const said = (it, v) => it.type === "choice" ? `${+v + 1}번 ${it.choices[+v] ?? ""}` : v;
@@ -499,27 +512,33 @@ setInterval(() => { if (set?.exam?.open && set.exam.ends) $$(".exam-left").forEa
 let examOpenList = false, examTimer = 0;
 // 단답형은 맞음과 틀림, 서술형은 채점 기준의 점수를 고른다.
 function gradeButtons(it, name) {
-  const full = it.type === "essay" ? it.rubric.reduce((a, r) => a + r.points, 0) || 5 : 1, now = set.result.students.find((s) => s.name === name)?.marks[it.id];
-  const at = (n) => `data-act="grade" data-item="${it.id}" data-name="${esc(name)}" data-mark="${n / full}" aria-pressed="${now === n / full}"`;
+  const full = it.type === "essay" ? it.points : 1, now = set.result.students.find((s) => s.name === name)?.marks[it.id];
+  const at = (n) => `data-act="grade" data-item="${it.id}" data-name="${esc(name)}" data-mark="${n / full}" aria-pressed="${now !== undefined && Math.abs(now - n / full) < 0.001}"`;
   if (it.type !== "essay") return `<button type="button" class="btn small" ${at(1)}>맞음</button><button type="button" class="btn small" ${at(0)}>틀림</button>`;
-  const steps = full <= 10 ? Array.from({ length: full + 1 }, (_, n) => n) : Array.from({ length: 11 }, (_, n) => Math.round((full * n) / 10));
-  return steps.map((n) => `<button type="button" class="btn small num" ${at(n)}>${n}점</button>`).join("");
+  if (full <= 10) return Array.from({ length: full + 1 }, (_, n) => `<button type="button" class="btn small num" ${at(n)}>${n}점</button>`).join("");
+  // 배점이 크면 채점 기준을 채운 만큼의 점수를 단추로 두고, 그 사이의 점수는 적게 한다.
+  let sums = new Set([0]);
+  for (const r of it.rubric) for (const n of [...sums]) sums.add(n + r.points);
+  sums = [...sums].sort((a, b) => a - b);
+  if (sums.length > 9 || sums.length < 3) sums = [0, Math.round(full / 2), full];
+  const typed = now === undefined ? "" : Math.round(now * full * 10) / 10;
+  return `${sums.map((n) => `<button type="button" class="btn small num" ${at(n)}>${n}점</button>`).join("")}<label class="typed">직접 입력 <input type="number" min="0" max="${full}" step="any" data-give="${it.id}" data-name="${esc(name)}" data-full="${full}" value="${typed}">점</label>`;
 }
-// 컴퓨터로 본 학생의 칸을 누르면 쓴 답을 보여 주고 점수를 고치게 한다.
+// 컴퓨터로 본 학생의 칸을 누르면 쓴 답을 보여 주고 점수를 고치게 한다. 종이로 본 학생의 서술형도 여기서 점수를 고른다(answer 는 null).
 function answerBox(it, name, answer) {
-  const i = set.items.indexOf(it), v = answer.trim();
-  openBox(`<form method="dialog" class="seen"><h2>${esc(name)}, ${i + 1}번</h2><div class="stack">${questionHtml(it)}<dl class="facts"><div><dt>학생 답</dt><dd>${v ? esc(said(it, answer)) : "쓰지 않음"}</dd></div>
+  const i = set.items.indexOf(it), v = (answer ?? "").trim(), done = set.result.students.find((s) => s.name === name)?.marks[it.id] !== undefined;
+  openBox(`<form method="dialog" class="seen"><h2>${esc(name)}, ${i + 1}번</h2><div class="stack">${questionHtml(it)}<dl class="facts">${answer === null ? "" : `<div><dt>학생 답</dt><dd>${v ? esc(said(it, answer)) : "쓰지 않음"}</dd></div>`}
     <div><dt>${it.type === "essay" ? "모범답안" : "정답"}</dt><dd>${esc(said(it, it.answer))}</dd></div>${it.rubric.length ? `<div><dt>채점 기준</dt><dd>${it.rubric.map((r) => `${esc(r.criterion)} (${r.points}점)`).join("<br>")}</dd></div>` : ""}</dl>
-    <div class="gives">${gradeButtons(it, name)}</div></div><div class="row"><button class="btn" value="">닫기</button></div></form>`);
+    <div class="gives">${gradeButtons(it, name)}</div></div><div class="row">${done && (answer === null || it.type === "essay" && v) ? `<button type="button" class="btn" data-act="grade" data-item="${it.id}" data-name="${esc(name)}" data-mark="">채점 취소</button>` : ""}<button class="btn" value="">닫기</button></div></form>`);
 }
 // 단답형을 정답과 다르게 쓴 답과 서술형은 교사가 보고 점수를 정한다.
 function answersToCheck() {
   const rows = set.items.flatMap((it, i) => it.type !== "short" && it.type !== "essay" ? [] : inOrder(set.exam?.entries ?? []).filter((e) => e.submitted && (e.answers[it.id] ?? "").trim()
     && set.result.students.find((s) => s.name === e.name)?.marks[it.id] === undefined).map((e) => ({ it, i, e })));
   if (!rows.length) return "";
-  return `<section class="card stack"><h2>확인할 답 ${rows.length}개</h2><ul class="checks">${rows.map(({ it, i, e }, n) => `<li>${rows[n - 1]?.it === it ? "" : `<div class="ask"><p><b class="num">${i + 1}번</b> ${esc(it.question)}</p>
+  return `<section class="card stack"><div><h2>확인할 답 ${rows.length}개</h2><p class="muted">${set.exam.show ? "모두 채점해야 점수가 나옵니다. 그전까지 학생 화면에는 ‘채점 중’으로 보입니다." : "모두 채점해야 점수가 나옵니다."}</p></div><ul class="checks">${rows.map(({ it, i, e }, n) => `<li>${rows[n - 1]?.it === it ? "" : `<div class="ask"><p><b class="num">${i + 1}번</b> ${esc(it.question)}</p>
     <p class="muted">${it.type === "essay" ? "모범답안" : "정답"}: ${esc(it.answer)}</p>${it.rubric.length ? `<p class="muted">채점 기준: ${it.rubric.map((r) => `${esc(r.criterion)} (${r.points}점)`).join(", ")}</p>` : ""}</div>`}
-    <div class="given"><div><b>${esc(e.name)}</b><p>${esc(e.answers[it.id])}</p></div><div class="row">${gradeButtons(it, e.name)}</div></div></li>`).join("")}</ul></section>`;
+    <div class="given ${it.type === "essay" ? "long" : ""}"><div><b>${esc(e.name)}</b><p>${esc(e.answers[it.id])}</p></div><div class="row">${gradeButtons(it, e.name)}</div></div></li>`).join("")}</ul></section>`;
 }
 // 시험을 보는 동안 새로 들어온 학생과 답안을 가져온다. 화면에서 매긴 점수는 바꾸지 않는다.
 function watchExam() {
@@ -557,18 +576,20 @@ function drawResult() {
   const levels = students.map((s) => levelOf(score(s, items), cut));
   const left = $(".scroll")?.scrollLeft ?? 0;
   const scores = students.map((s) => score(s, items)).filter((v) => v !== null);
+  const half = (s) => { const n = ungraded(s, items); return n > 0 && n < items.length; }, late = students.filter(half).length;
   const given = Object.fromEntries((set.exam?.entries ?? []).filter((e) => e.submitted).map((e) => [e.name, e.answers]));
   frame(`<div class="stack">${setHead(students.length && items.length ? button("xlsx", `${ARROW}엑셀로 받기`, "만드는 중", 'data-act="xlsx"') : "")}
       ${items.length && set.status !== "running" ? `<div id="exam-area">${examCard()}</div>` : ""}${answersToCheck()}
       ${students.length ? `<div class="cut"><label>상 <input type="number" id="high" min="1" max="100" value="${cut.high}">점 이상</label><label>중 <input type="number" id="mid" min="0" max="99" value="${cut.mid}">점 이상</label>${items.length && !set.exam && students.some((s) => items.some((it) => s.marks[it.id] === undefined)) ? '<button type="button" class="btn" data-act="fill-right">빈칸을 모두 맞음으로</button>' : ""}</div>` : ""}
     ${students.length && items.length ? `<div class="summary"><div><span class="muted">평균</span> <b class="num">${scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : "-"}</b>점</div>${[...LEVELS].reverse().map((lv) => `<div><span class="level ${lv}">${lv}</span> <b class="num">${levels.filter((x) => x === lv).length}</b>명</div>`).join("")}</div>
+    ${late ? `<p class="notice">채점이 끝나지 않은 학생 <b class="num">${late}명</b>은 평균과 성취도에서 뺐습니다.</p>` : ""}
     <div class="scroll" tabindex="0" aria-label="채점표"><table class="grid"><thead><tr><th>학생</th>${items.map((it, i) => `<th class="num" title="${esc(it.question)}">${i + 1}</th>`).join("")}<th>점수</th><th>성취도</th><th></th></tr></thead>
-      <tbody>${students.map((s, r) => `<tr><th title="${esc(s.name)}">${esc(s.name)}</th>${items.map((it, i) => { const m = s.marks[it.id]; return `<td><button type="button" class="mark ${m === 1 ? "ok" : m === 0 ? "no" : m === undefined ? "" : "half"}" ${given[s.name]?.[it.id] ? `title="학생 답: ${esc(said(it, given[s.name][it.id]))}"` : ""} data-act="mark" data-r="${r}" data-item="${it.id}" aria-label="${esc(s.name)} ${i + 1}번 ${m === 1 ? "맞음" : m === 0 ? "틀림" : m === undefined ? "채점 전" : "부분 점수"}">${m === 1 ? "○" : m === 0 ? "✕" : m === undefined ? "" : "△"}</button></td>`; }).join("")}
-        <td class="num">${score(s, items) ?? "-"}</td><td>${levels[r] ? `<span class="level ${levels[r]}">${levels[r]}</span>` : "-"}</td>
+      <tbody>${students.map((s, r) => `<tr><th title="${esc(s.name)}">${esc(s.name)}</th>${items.map((it, i) => { const m = s.marks[it.id]; return `<td><button type="button" class="mark ${m === 1 ? "ok" : m === 0 ? "no" : m === undefined ? "" : "half"}" ${given[s.name]?.[it.id] ? `title="학생 답: ${esc(said(it, given[s.name][it.id]))}"` : ""} data-act="mark" data-r="${r}" data-item="${it.id}" aria-label="${esc(s.name)} ${i + 1}번 ${m === 1 ? "맞음" : m === 0 ? "틀림" : m === undefined ? "채점 전" : `${it.points}점 가운데 ${Math.round(m * it.points * 10) / 10}점`}">${m === 1 ? "○" : m === 0 ? "✕" : m === undefined ? "" : Math.round(m * it.points * 10) / 10}</button></td>`; }).join("")}
+        <td class="num">${half(s) ? `<span class="muted" title="${ungraded(s, items)}문항을 아직 채점하지 않았습니다.">채점 중</span>` : score(s, items) === null ? "-" : `<span title="${earned(s, items)} / ${total(items)}점">${score(s, items)}</span>`}</td><td>${levels[r] ? `<span class="level ${levels[r]}">${levels[r]}</span>` : "-"}</td>
         <td>${given[s.name] ? "" : `<button type="button" class="text" data-act="all-right" data-r="${r}">모두 맞음</button> `}<button type="button" class="text danger" data-act="student-del" data-r="${r}">삭제</button></td></tr>`).join("")}</tbody>
-      <tfoot><tr><th>정답률</th>${items.map((it) => { const v = rate(it); return `<td class="num">${v === null ? "-" : v + "%"}</td>`; }).join("")}<td></td><td></td><td></td></tr></tfoot></table></div>
+      <tfoot><tr class="worths"><th>배점</th>${items.map((it) => `<td class="num">${it.points}</td>`).join("")}<td class="num">${total(items)}</td><td></td><td></td></tr><tr><th>정답률</th>${items.map((it) => { const v = rate(it); return `<td class="num">${pending(it) ? '<span class="muted">채점 중</span>' : v === null ? "-" : v + "%"}</td>`; }).join("")}<td></td><td></td><td></td></tr></tfoot></table></div>
     ${goalRates()}
-    <p class="muted">칸을 누르거나 O, X 키로 채점합니다.${set.exam ? " 컴퓨터로 본 학생은 칸을 누르면 쓴 답이 나옵니다." : ""} 자동으로 저장되고, 학생 이름은 AI에 보내지 않습니다.</p>` : ""}
+    <p class="muted">칸을 누르거나 O, X 키로 채점합니다. 서술형은 칸을 누르면 점수를 고를 수 있습니다.${set.exam ? " 컴퓨터로 본 학생은 칸을 누르면 쓴 답이 나옵니다." : ""} 점수는 배점을 반영해 100점 만점으로 바꾼 값입니다. 자동으로 저장되고, 학생 이름은 AI에 보내지 않습니다.</p>` : ""}
     <form class="card stack" id="add"><div class="between"><h2>학생 명단</h2>
         <label class="btn pickfile ${busy.has("roster") ? "busy" : students.length || draft.names ? "" : "primary"}">${busy.has("roster") ? "읽는 중" : "출석부 불러오기"}<input type="file" ${busy.has("roster") ? "disabled" : ""} accept=".xlsx,.xlsm,.xls,.csv,.txt,.hwp,.hwpx,.docx,.pdf"></label></div>
       ${rosters.length ? `<div><span class="label">저장한 반</span><div class="rosters" style="margin-top:6px">${rosters.map((r, i) => `<span><button type="button" data-act="roster-use" data-i="${i}">${esc(r.name)} (${r.students.length}명)</button><button type="button" data-act="roster-del" data-i="${i}" aria-label="${esc(r.name)} 명단 삭제">삭제</button></span>`).join("")}</div></div>` : ""}
@@ -605,6 +626,7 @@ function drawPlan() {
   frame(`<div class="stack">${setHead()}<div class="between"><div class="seg" role="group" aria-label="성취도">${LEVELS.map((lv) => `<button type="button" data-act="level" data-level="${lv}" aria-pressed="${lv === level}">성취도 ${lv}</button>`).join("")}</div>
       ${plan ? `<div class="row">${button(key, "다시 만들기", "만드는 중", 'data-act="plan"')}${downloads([["plan", "지도안(교사용)"], ["tasks", "보강과제(학생용)"]])}</div>` : ""}</div>
     ${who.length ? `<p><b>대상 학생 ${who.length}명</b> <span class="muted">${who.slice(0, 12).map(esc).join(", ")}${who.length > 12 ? ` 외 ${who.length - 12}명` : ""}</span></p>` : ""}
+    ${students.some((s) => { const n = ungraded(s, set.items); return n > 0 && n < set.items.length; }) ? '<p class="notice">채점이 끝나지 않은 학생이 있습니다. 채점을 마치면 대상 학생이 달라질 수 있습니다.</p>' : ""}
     ${plan ? `<article class="card plan"><section><h2>어디서 막히는가</h2><p>${esc(plan.diagnosis)}</p>${plan.used_result ? '<p class="muted">입력한 학생 결과의 오답률을 반영했습니다.</p>' : ""}</section>
       <section><h2>다시 다룰 개념</h2><div class="focus">${plan.focus.map((f) => `<div><h3>${esc(f.concept)}</h3><p>${esc(f.explanation)}</p></div>`).join("")}</div></section>
       <section><h2>수업 순서</h2><ol class="steps">${plan.steps.map((s) => `<li><span class="min num">${s.minutes}분</span><div><h3>${esc(s.title)}</h3><p>${esc(s.activity)}</p><blockquote>${esc(s.teacher_talk)}</blockquote></div></li>`).join("")}</ol></section>
@@ -658,7 +680,8 @@ const acts = {
   "exam-close": async () => {
     if (!set.exam.begun) return examWork(() => api(`/sets/${set.id}/exam/close`, "POST"));
     const still = set.exam.entries.filter((e) => !e.submitted).length;
-    if (!await confirmBox("시험 끝내기", still ? `아직 푸는 학생이 ${still}명 있습니다. 지금까지 쓴 답을 걷고 시험을 끝냅니다.` : "시험을 끝냅니다. 더 들어올 수 없습니다.", "끝내기")) return;
+    const hand = set.exam.show && set.items.some((it) => it.type === "essay" || it.type === "short") ? " 학생 점수는 채점을 모두 마친 뒤에 보입니다." : "";
+    if (!await confirmBox("시험 끝내기", (still ? `아직 푸는 학생이 ${still}명 있습니다. 지금까지 쓴 답을 걷고 시험을 끝냅니다.` : "시험을 끝냅니다. 더 들어올 수 없습니다.") + hand, "끝내기")) return;
     await examWork(() => api(`/sets/${set.id}/exam/close`, "POST"));
   },
   "exam-reset": async (el) => {
@@ -673,7 +696,7 @@ const acts = {
   },
   grade: (el) => {
     const s = set.result.students.find((x) => x.name === el.dataset.name);
-    s.marks[el.dataset.item] = +el.dataset.mark;
+    if (el.dataset.mark === "") delete s.marks[el.dataset.item]; else s.marks[el.dataset.item] = +el.dataset.mark;
     saveResult(); drawResult();
     if ($("#dialog").open) $("#dialog").close();
   },
@@ -737,6 +760,7 @@ const acts = {
       <label class="field"><span>유형</span><select name="type">${Object.entries({ ...TYPES, not: "객관식 부정형", combo: "객관식 합답형" }).map(([k, name]) => `<option value="${k}">${name}</option>`).join("")}</select></label>
       <label class="field"><span>난이도</span><select name="difficulty">${LEVELS.map((lv) => `<option ${lv === "중" ? "selected" : ""}>${lv}</option>`).join("")}</select></label>
       <label class="field"><span>학습목표</span><select name="objective">${lesson.objectives.map((o) => `<option value="${esc(o)}">${esc(o)}</option>`).join("")}</select></label>
+      ${set.result.students.some((s) => Object.keys(s.marks).length) ? '<p class="box-note">이미 채점한 학생이 있습니다. 문항을 추가하면 그 학생들은 새 문항까지 채점해야 점수가 나옵니다.</p>' : ""}
       <div class="row"><button class="btn" value="">취소</button><button class="btn" value="own">직접 쓰기</button><button class="btn primary" value="ai">AI로 만들기</button></div></form>`);
     const how = await box, pick = Object.fromEntries($$("#dialog select").map((s) => [s.name, s.value]));
     if (!how) return;
@@ -758,6 +782,49 @@ const acts = {
   },
   edit: (_el, it) => { draftItem = null; editing = it.id; drawQuiz(); $(".edit textarea").focus(); },
   cancel: () => { editing = draftItem = null; drawQuiz(); },
+  check: () => {
+    const id = set.id;
+    return work("check", async () => {
+      const got = await api(`/sets/${id}/check`, "POST");
+      if (set?.id !== id) return;
+      set.leaks = got;
+      toast(got.found.length ? `정답이 드러나는 문항을 ${new Set(got.found.map((f) => f.target)).size}개 찾았습니다.` : "정답이 드러나는 문항이 없습니다.");
+    }, () => { if (route.tab === "quiz" && set?.id === id && editing === null) drawQuiz(); });
+  },
+  "leak-ok": async (el, it) => { await api(`/sets/${set.id}/leaks/ok`, "POST", { giver: +el.dataset.giver, target: it.id }); await reload(); drawQuiz(); },
+  points: async () => {
+    if (set.exam?.open) return toast("시험을 보는 중입니다. 시험을 끝낸 뒤에 배점을 바꿔 주세요.", true);
+    const kinds = Object.entries(TYPES).filter(([k]) => set.items.some((it) => it.type === k));
+    const box = openBox(`<form method="dialog" class="worth-box"><h2>배점</h2><div class="stack">
+      <div><span class="label">유형별로 한 번에</span><div class="kinds">${kinds.map(([k, name]) => { const same = new Set(set.items.filter((it) => it.type === k).map((it) => it.points)); return `<label><span>${name}</span><input type="number" min="1" max="100" data-kind="${k}" value="${same.size === 1 ? [...same][0] : ""}">점</label>`; }).join("")}</div></div>
+      <ul>${set.items.map((it, i) => `<li><b class="num">${i + 1}</b><span>${esc(it.question.split("\n")[0])}</span><label><input type="number" min="1" max="100" required name="p${it.id}" data-type="${it.type}" value="${it.points}" aria-label="${i + 1}번 배점">점</label></li>`).join("")}</ul>
+      <div class="between"><span>총점 <b class="num" id="worth-sum"></b></span><button type="button" class="btn small" id="worth-100">100점으로 맞추기</button></div>
+      <p class="muted">서술형은 채점 기준의 점수도 같은 비율로 바뀝니다. 이미 채점한 결과에는 바로 반영됩니다.</p></div>
+      <div class="row"><button type="button" class="btn" id="worth-no">취소</button><button class="btn primary" value="yes">저장</button></div></form>`);
+    const form = $("#dialog form"), fields = $$("ul input", form), sum = () => fields.reduce((a, f) => a + (parseInt(f.value) || 0), 0), show = () => ($("#worth-sum").textContent = `${sum()}점`);
+    show();
+    $("#worth-no").onclick = () => $("#dialog").close("");
+    form.oninput = (e) => {
+      const kind = e.target.dataset.kind;
+      if (kind && e.target.value) fields.filter((f) => f.dataset.type === kind).forEach((f) => (f.value = e.target.value));
+      show();
+    };
+    // 지금 배점의 비율을 지키면서 합이 100이 되게 나눈다.
+    $("#worth-100").onclick = () => {
+      const now = fields.map((f) => Math.max(1, parseInt(f.value) || 1)), all = now.reduce((a, b) => a + b, 0), exact = now.map((n) => (n * 100) / all), out = exact.map((x) => Math.max(1, Math.floor(x)));
+      const order = exact.map((x, i) => [x - out[i], i]).sort((a, b) => b[0] - a[0]);
+      for (let n = 0, rest = 100 - out.reduce((a, b) => a + b, 0); rest > 0; n++, rest--) out[order[n % order.length][1]]++;
+      for (let rest = out.reduce((a, b) => a + b, 0) - 100; rest > 0; rest--) out[out.indexOf(Math.max(...out))]--;
+      fields.forEach((f, i) => (f.value = out[i]));
+      $$("[data-kind]", form).forEach((k) => { const same = new Set(fields.filter((f) => f.dataset.type === k.dataset.kind).map((f) => f.value)); k.value = same.size === 1 ? [...same][0] : ""; });
+      show();
+    };
+    if (await box !== "yes") return;
+    await flush();
+    await api(`/sets/${set.id}/points`, "PUT", { points: Object.fromEntries(fields.map((f) => [f.name.slice(1), parseInt(f.value)])) });
+    await reload(); drawQuiz();
+    toast("배점을 저장했습니다.");
+  },
   confirm: async (_el, it) => { await api(`/items/${it.id}/confirm`, "POST"); await reload(); drawQuiz(); },
   again: async (_el, it) => {
     if (it.edited && !await confirmBox("문항 다시 만들기", "직접 수정한 문항입니다. 다시 만들면 수정한 내용이 없어져요.", "다시 만들기")) return;
@@ -776,7 +843,8 @@ const acts = {
   mark: (el) => {
     const { name } = set.result.students[+el.dataset.r], entry = set.exam?.entries.find((e) => e.submitted && e.name === name);
     if (entry) return answerBox(set.items.find((x) => x.id === +el.dataset.item), name, entry.answers[el.dataset.item] ?? "");
-    const marks = set.result.students[+el.dataset.r].marks, id = el.dataset.item;
+    const marks = set.result.students[+el.dataset.r].marks, id = el.dataset.item, essay = set.items.find((x) => x.id === +id);
+    if (essay.type === "essay") return answerBox(essay, name, null);
     if (marks[id] === 1) marks[id] = 0; else if (marks[id] === 0) delete marks[id]; else marks[id] = 1;
     saveResult(); drawResult();
     $(`.mark[data-r="${el.dataset.r}"][data-item="${id}"]`).focus({ preventScroll: true });
@@ -854,6 +922,12 @@ main.addEventListener("submit", guard(async (e) => {
     e.preventDefault();
     const { room, minutes, show } = e.target.elements;
     examForm = { room: room.value, minutes: Math.max(0, Math.min(300, parseInt(minutes.value) || 0)), show: show.checked };
+    const risky = set.items.filter((it) => it.notes.length || set.leaks.found.some((f) => f.target === it.id)).length, unseen = set.items.length > 1 && !set.leaks.checked;
+    if ((risky || unseen) && await openBox(`<form method="dialog"><h2>시험 열기</h2><p>${risky ? `검토가 필요한 문항이 ${risky}개 있습니다.` : "한 문항이 다른 문항의 정답을 알려 주는지 아직 검사하지 않았습니다."} 문항 화면에서 확인한 뒤에 여는 것이 좋습니다.</p>
+      <div class="row"><button class="btn" value="open">그대로 열기</button><button class="btn primary" value="see">문항 확인</button></div></form>`) !== "open") {
+      if ($("#dialog").returnValue === "see") go(lesson.id, "quiz");
+      return;
+    }
     return examWork(() => api(`/sets/${set.id}/exam`, "POST", examForm));
   }
   if (!e.target.matches(".edit")) return;
@@ -874,6 +948,13 @@ main.addEventListener("change", (e) => {
 addEventListener("pagehide", () => { if (pendingSave) pendingSave(); });
 
 // ── 이동 ──
+document.addEventListener("change", (e) => {
+  const el = e.target;
+  if (!el.dataset?.give) return;
+  const n = parseFloat(el.value), full = +el.dataset.full;
+  if (!(n >= 0 && n <= full)) { el.value = ""; return toast(`0점에서 ${full}점 사이로 적어 주세요.`, true); }
+  acts.grade({ dataset: { item: el.dataset.give, name: el.dataset.name, mark: String(n / full) } });
+});
 const navigate = guard(async () => {
   if ($("#dialog").open) $("#dialog").close();
   const mine = ++token;

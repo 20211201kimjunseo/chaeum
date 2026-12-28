@@ -174,7 +174,19 @@ mark { background: #ffe88a; color: inherit; border-radius: 2px; padding: 1px 0; 
 .set-head select { width: auto; max-width: 240px; }
 .quiz { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-items: start; }
 .quiz.split { grid-template-columns: minmax(0, 1fr) 340px; }
-#body > .seg { margin-bottom: 18px; }
+#body > .tools { margin-bottom: 18px; } .tools .btn b { margin-left: 5px; color: var(--pine); }
+.notice.between { flex-wrap: nowrap; } .stack > .notice { margin-bottom: 0; } .notice .btn { flex: none; }
+.warn p { margin: 0; } .gives-note { margin-top: 12px; color: var(--amber); font-size: .9rem; }
+.field.narrow { max-width: 110px; }
+.worths td, .worths th { color: var(--soft); font-weight: 500; }
+dialog .box-note { padding-block: 0; color: var(--amber); font-size: .92rem; }
+dialog:has(.worth-box) { width: min(680px, calc(100vw - 32px)); }
+dialog .worth-box > .stack { gap: 14px; padding: 16px 18px; } dialog .worth-box p { padding: 0; }
+.kinds { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 7px; } .kinds label, .worth-box li label { display: inline-flex; align-items: center; gap: 6px; }
+.worth-box input[type=number] { width: 68px; padding: 6px 8px; text-align: right; }
+.worth-box ul { max-height: min(44vh, 400px); overflow-y: auto; border-block: 1px solid var(--line); }
+.worth-box li { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 7px 4px; border-bottom: 1px solid var(--line); } .worth-box li:last-child { border: 0; }
+.worth-box li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .worth-box li > b { color: var(--pine); text-align: center; }
 .write { margin-top: 14px; border-bottom: 1px solid #aebdb5; height: 34px; max-width: 320px; }
 .write.essay { max-width: none; height: 105px; background: repeating-linear-gradient(transparent 0 34px, #aebdb5 34px 35px); border: 0; }
 .item { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 0 10px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r); padding: 22px 24px 16px 14px; scroll-margin-top: 16px; box-shadow: var(--lift); }
@@ -329,7 +341,9 @@ dialog:has(.big) { width: min(900px, calc(100vw - 32px)); }
 dialog:has(.seen) { width: min(560px, calc(100vw - 32px)); }
 .seen > .stack { max-height: 66vh; overflow-y: auto; padding: 18px; }
 .seen .facts dd { white-space: pre-wrap; }
+.given.long { display: grid; justify-content: stretch; }
 .gives { display: flex; flex-wrap: wrap; gap: 7px; }
+.typed { display: inline-flex; align-items: center; gap: 7px; margin-left: 6px; font-size: .92rem; color: var(--soft); } .typed input { width: 76px; padding: 5px 8px; text-align: right; }
 .gives [aria-pressed=true] { border-color: var(--pine); background: var(--mint); color: var(--pine); }
 #toast { position: fixed; inset: auto auto 26px 50%; margin: 0; border: 0; z-index: 20; transform: translateX(-50%); max-width: min(560px, calc(100vw - 32px)); padding: 11px 18px; background: var(--ink); color: #fff; border-radius: var(--rc); font-weight: 550; }
 #toast:empty { display: none; }

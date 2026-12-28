@@ -59,7 +59,7 @@ main.paper { display: grid; gap: 16px; min-width: 0; }
 .item { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 6px; padding: 20px 20px 22px 14px; }
 .item > b { color: var(--pine); font-size: 1.15rem; line-height: 1.5; text-align: center; }
 .q { font-weight: 600; font-size: 1.05rem; white-space: pre-wrap; }
-.keepline { white-space: nowrap; }
+.keepline { white-space: nowrap; } .worth { color: var(--soft); font-weight: 500; font-size: .92em; white-space: nowrap; }
 .view { margin-top: 10px; padding: 9px 15px 11px; border: 1px solid #aebdb5; border-radius: 9px; font-weight: 400; }
 .view b { display: block; text-align: center; font-weight: 600; }
 .picks { display: grid; gap: 8px; margin-top: 14px; }
@@ -73,6 +73,7 @@ main.paper { display: grid; gap: 16px; min-width: 0; }
 .picks span { white-space: pre-wrap; }
 .write { margin-top: 14px; } textarea { min-height: 130px; line-height: 1.6; resize: vertical; }
 .end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.mine .part { color: #8a5a00; font-weight: 700; } .wait { max-width: 1180px; margin: 0 auto; padding: 18px 18px 0; font-weight: 600; }
 div.mine { margin-top: 12px; display: grid; gap: 5px; } .mine .yes { color: var(--pine); font-weight: 700; } .mine .no { color: var(--pen); font-weight: 700; }
 .mine p { white-space: pre-wrap; }
 dialog { width: min(380px, calc(100vw - 32px)); padding: 24px; border: 0; border-radius: 14px; color: var(--ink); box-shadow: 0 18px 50px #1b262133; }
@@ -94,7 +95,7 @@ dialog::backdrop { background: #1b262159; } dialog .row { display: flex; justify
 <div id="app"></div><div id="note" role="status"></div>
 <dialog id="ask"><form method="dialog"><p id="ask-text"></p><div class="row"><button class="btn" value="">더 풀기</button><button class="btn primary" value="yes">제출</button></div></form></dialog>
 <script type="module">
-import { questionHtml, esc, api, score } from "/common.js";
+import { questionHtml, esc, api, score, total, showsPoints, ungraded, earned } from "/common.js";
 const app = document.getElementById("app"), $ = (s, root = document) => root.querySelector(s);
 const brand = '<div class="brand"><img src="/icon.svg" alt="" width="30" height="30">채움 시험</div>';
 let end = 0, paper = null, answers = {}, saveTimer = 0, clock = 0, watch = 0, ending = false, dirty = false;
@@ -172,7 +173,7 @@ function draw() {
   stop();
   document.title = `${paper.title} - 채움`;
   app.innerHTML = `<header class="top"><div><div><b>${esc(paper.title)}</b><span class="muted">${esc(paper.name)}</span></div><div class="side">${paper.left === null ? "" : '<span class="muted">남은 시간</span>'}<b id="left"></b></div></div></header>
-    <div class="room"><main class="paper">${paper.items.map((it, i) => `<section class="card item" id="q${i + 1}"><b>${i + 1}</b><div>${questionHtml(it)}${field(it)}</div></section>`).join("")}</main>
+    <div class="room"><main class="paper">${paper.items.map((it, i) => `<section class="card item" id="q${i + 1}"><b>${i + 1}</b><div>${questionHtml(it, showsPoints(paper.items))}${field(it)}</div></section>`).join("")}</main>
     <aside class="card sheet" aria-label="답안"><h2>답안 <span class="muted" id="count"></span></h2><ol id="rows"></ol>
       <div class="foot"><span class="muted" id="saved">답은 자동으로 저장됩니다.</span><button type="button" class="btn" id="fold"></button><button type="button" class="btn primary" id="submit">제출하기</button></div></aside></div>`;
   count();
@@ -193,7 +194,7 @@ function draw() {
   $("#fold").onclick = () => fold(!$(".sheet").classList.contains("show"));
   $("#submit").onclick = () => {
     const rest = blank();
-    $("#ask-text").textContent = rest.length ? `${rest.slice(0, 10).join(", ")}번${rest.length > 10 ? ` 등 ${rest.length}문항` : ""}을 아직 풀지 않았습니다. 제출할까요?` : "제출하면 고칠 수 없습니다. 제출할까요?";
+    $("#ask-text").textContent = rest.length ? `${rest.slice(0, 10).join(", ")}번${rest.length > 10 ? ` 등 ${rest.length}문항` : ""}을 아직 풀지 않았습니다. 제출할까요?` : "제출하면 답을 바꿀 수 없습니다. 제출할까요?";
     $("#ask form").onsubmit = (e) => { if (e.submitter?.value === "yes") submit(); else if (rest.length) jump(rest[0]); };
     $("#ask").showModal();
   };
@@ -260,23 +261,39 @@ async function submit() {
     setTimeout(() => { ending = false; submit(); }, 3000);
   }
 }
+// 제출한 뒤에는 선생님의 채점을 따라 화면이 저절로 바뀐다.
 function done() {
   stop(); dirty = false;
+  watch = setInterval(refresh, 4000);
   if (!paper.items.length) {
-    app.innerHTML = `<div class="door">${brand}<div class="card"><h1>제출했습니다</h1><p>${esc(paper.name)} 학생의 답안을 받았습니다.</p>${paper.open ? '<p class="muted">선생님이 시험을 끝낼 때까지 기다려 주세요.</p>' : ""}</div></div>`;
-    if (paper.open) watch = setInterval(async () => { const next = await api("/exam").catch((e) => e.status === 401 ? door(e.message) : null); if (next && !next.open) { paper = next; done(); } }, 10000);
+    app.innerHTML = `<div class="door">${brand}<div class="card"><h1>제출했습니다</h1><p>${esc(paper.name)} 학생의 답안을 받았습니다.</p>${paper.open ? '<p class="muted">선생님이 시험을 끝낼 때까지 기다려 주세요.</p>' : '<p class="muted">시험이 끝났습니다. 결과는 선생님께 확인해 주세요.</p>'}</div></div>`;
     return;
   }
-  const marks = paper.marks, wait = paper.items.filter((it) => typeof marks[it.id] !== "number").length;
+  const marks = paper.marks, wait = ungraded({ marks }, paper.items), all = total(paper.items), shown = showsPoints(paper.items);
   const said = (it, v) => it.type === "choice" ? `${+v + 1}번 ${it.choices[+v] ?? ""}` : String(v);
-  const word = (m) => m === 1 ? "맞음" : m === 0 ? "틀림" : typeof m === "number" ? "부분 점수" : "채점 전", tone = (m) => m === 1 ? "yes" : m === 0 ? "no" : "muted";
-  app.innerHTML = `<header class="top"><div><div><b>${esc(paper.title)}</b><span class="muted">${esc(paper.name)}</span></div><div class="side"><span class="muted">${wait ? `${wait}문항 채점 전` : ""}</span><b>${score({ marks }, paper.items) ?? "-"}점</b></div></div></header>
-    <div class="room"><main class="paper">${paper.items.map((it, i) => { const m = marks[it.id], v = paper.answers[it.id] ?? ""; return `<section class="card item" id="q${i + 1}"><b>${i + 1}</b><div>${questionHtml(it)}<div class="mine">
-      <p><span class="${tone(m)}">${word(m)}</span> 내 답: ${v.trim() ? esc(said(it, v)) : "쓰지 않음"}</p>
+  const got = (it) => `${Math.round(marks[it.id] * it.points * 100) / 100} / ${it.points}점`;
+  const word = (it) => { const m = marks[it.id]; return typeof m !== "number" ? "채점 중" : it.type === "essay" ? got(it) : m === 1 ? "맞음" : m === 0 ? "틀림" : "부분 점수"; };
+  const tone = (it) => ({ 1: "yes", 0: "no" })[marks[it.id]] ?? (typeof marks[it.id] === "number" ? "part" : "muted");
+  app.innerHTML = `<header class="top"><div><div><b>${esc(paper.title)}</b><span class="muted">${esc(paper.name)}</span></div><div class="side">${wait ? "<b>채점 중</b>"
+      : `${shown && all !== 100 ? `<span class="muted">${all}점 중 ${earned({ marks }, paper.items)}점</span>` : ""}<b>${score({ marks }, paper.items)}점</b>`}</div></div></header>
+    ${wait ? `<p class="wait"><span class="dot"></span>선생님이 ${wait}문항을 채점하고 있습니다. 채점이 끝나면 점수가 자동으로 나옵니다.</p>` : ""}
+    <div class="room"><main class="paper">${paper.items.map((it, i) => { const v = paper.answers[it.id] ?? ""; return `<section class="card item" id="q${i + 1}"><b>${i + 1}</b><div>${questionHtml(it, shown)}<div class="mine">
+      <p><span class="${tone(it)}">${word(it)}</span> 내 답: ${v.trim() ? esc(said(it, v)) : "쓰지 않음"}</p>
       <p><b>${it.type === "essay" ? "모범답안" : "정답"}</b> ${esc(said(it, it.answer))}</p>${it.explanation ? `<p class="muted">${esc(it.explanation)}</p>` : ""}</div></div></section>`; }).join("")}</main>
-    <aside class="card sheet marks mine"><h2>채점 결과</h2><ol>${paper.items.map((it, i) => `<li><a href="#q${i + 1}" data-n="${i + 1}">${i + 1}</a><span class="words ${tone(marks[it.id])}">${word(marks[it.id])}</span></li>`).join("")}</ol></aside></div>`;
+    <aside class="card sheet marks mine"><h2>채점 결과</h2><ol>${paper.items.map((it, i) => `<li><a href="#q${i + 1}" data-n="${i + 1}">${i + 1}</a><span class="words ${tone(it)}">${word(it)}</span></li>`).join("")}</ol></aside></div>`;
   $(".marks").onclick = (e) => { const a = e.target.closest("a"); if (a) { e.preventDefault(); jump(a.dataset.n); } };
 }
+async function refresh() {
+  let next;
+  try { next = await api("/exam"); } catch (e) { if (e.status === 401) door(e.message); return; } // 잠깐 끊긴 것이면 다음에 다시 묻는다.
+  if (!watch || !paper.submitted || JSON.stringify(next) === JSON.stringify(paper)) return;
+  const before = paper.items.length ? ungraded(paper, paper.items) : -1, y = scrollY;
+  paper = next; done(); scrollTo(0, y);
+  if (!paper.items.length || before < 0) return;
+  const left = ungraded(paper, paper.items);
+  if (!left) note(before ? "채점이 끝났습니다." : "점수가 바뀌었습니다.");
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && paper?.submitted && watch) refresh(); });
 addEventListener("beforeunload", (e) => { if (dirty) e.preventDefault(); });
 load().catch((e) => door(e.status === 401 ? "" : e.message));
 </script>

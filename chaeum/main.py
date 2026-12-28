@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, db, exam, generate, llm, pdf, report, roster
+from . import config, db, exam, generate, leak, llm, pdf, points, report, roster
 from .extract import ExtractError, extract
 from .retrieval import Index
 
@@ -203,6 +203,30 @@ class SetRequest(BaseModel):
     scope: tuple[int, int] | None = None  # 출제 범위. 첫 쪽과 끝 쪽의 id
 
 
+def check_leaks(set_id: int, quiet: bool = False) -> None:
+    """다른 문항의 정답을 알려 주는 문항을 찾아 적어 둔다. 새로 생기거나 바뀐 문항만 본다."""
+    with db.connect() as con:
+        row = con.execute("SELECT leaks FROM qset WHERE id=?", (set_id,)).fetchone()
+        items = db.items(con, set_id)
+    known = set(json.loads(row["leaks"])["seen"]) if row and row["leaks"] else set()
+    try:
+        found = leak.check(items, known)
+    except (llm.LLMError, KeyError, TypeError, AttributeError):
+        if quiet:  # 문항은 이미 만들었다. 화면에 검사하지 않았다고 나오고, 교사가 다시 검사할 수 있다.
+            return
+        raise
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT leaks FROM qset WHERE id=?", (set_id,)).fetchone()
+        if not row:
+            return
+        saved = json.loads(row["leaks"]) if row["leaks"] else {"seen": [], "found": []}
+        old = {(f["giver"], f["target"]) for f in saved["found"]}
+        saved["found"] += [f for f in found if (f["giver"], f["target"]) not in old]
+        saved["seen"] = sorted({*saved["seen"], *(leak.stamp(it) for it in items)})
+        con.execute("UPDATE qset SET leaks=? WHERE id=?", (db.dumps(saved), set_id))
+
+
 def _run(set_id: int, lesson: dict, pages: list[dict], slots: list[dict]) -> None:
     failed, message, status = 0, "", "done"
     try:
@@ -230,7 +254,9 @@ def _run(set_id: int, lesson: dict, pages: list[dict], slots: list[dict]) -> Non
                     con.execute("INSERT INTO item(set_id, pos, data) VALUES(?,?,?)", (set_id, pos, db.dumps(item)))
                 con.execute("UPDATE qset SET done=done+1 WHERE id=?", (set_id,))
         message = f"{failed}개 문항은 만들지 못했습니다." if failed else ""
-        if not previous:
+        if previous:
+            check_leaks(set_id, quiet=True)
+        else:
             status, message = "failed", "모델의 답이 형식에 맞지 않아 문항을 만들지 못했습니다. 다시 시도하거나 생성 방식을 바꿔 주세요."
     except llm.LLMError as exc:
         status, message = "failed", str(exc)
@@ -311,6 +337,53 @@ def delete_set(set_id: int):
     return {"ok": True}
 
 
+@app.post("/api/sets/{set_id}/check")
+def check_set(set_id: int):
+    """시험지 전체에서 정답이 드러나는 문항을 찾는다."""
+    with db.connect() as con:
+        qset = _need(con.execute("SELECT status FROM qset WHERE id=?", (set_id,)).fetchone(), "평가지")
+    if qset["status"] == "running":
+        raise HTTPException(409, "문항을 만드는 중입니다. 끝난 뒤에 검사해 주세요.")
+    check_leaks(set_id)
+    with db.connect() as con:
+        return _need(db.full_set(con, set_id), "평가지")["leaks"]
+
+
+class Pair(BaseModel):
+    giver: int
+    target: int
+
+
+@app.post("/api/sets/{set_id}/leaks/ok")
+def accept_leak(set_id: int, body: Pair):
+    """교사가 보고 그대로 두기로 한 것은 다시 알리지 않는다."""
+    with db.connect() as con:
+        row = _need(con.execute("SELECT leaks FROM qset WHERE id=?", (set_id,)).fetchone(), "평가지")
+        stamps = {it["id"]: leak.stamp(it) for it in db.items(con, set_id)}
+        if row["leaks"]:
+            saved = json.loads(row["leaks"])
+            saved["found"] = [f for f in saved["found"] if (f["giver"], f["target"]) != (stamps.get(body.giver), stamps.get(body.target))]
+            con.execute("UPDATE qset SET leaks=? WHERE id=?", (db.dumps(saved), set_id))
+    return {"ok": True}
+
+
+class Points(BaseModel):
+    points: dict[int, Annotated[int, Field(ge=1, le=100)]] = Field(max_length=40)
+
+
+@app.put("/api/sets/{set_id}/points")
+def set_points(set_id: int, body: Points):
+    with db.connect() as con:
+        _not_in_exam(con, set_id)
+        rows = {r["id"]: json.loads(r["data"]) for r in con.execute("SELECT id, data FROM item WHERE set_id=?", (set_id,))}
+        if set(rows) != set(body.points):
+            raise HTTPException(409, "문항 목록이 바뀌었습니다. 새로고침해 주세요.")
+        for i, data in rows.items():
+            points.put(data, body.points[i])
+            con.execute("UPDATE item SET data=? WHERE id=?", (db.dumps(data), i))
+    return {"ok": True}
+
+
 # ── 문항 ────────────────────────────────────────────────
 
 class Rubric(BaseModel):
@@ -331,6 +404,7 @@ class ItemEdit(BaseModel):
     explanation: str = Field("", max_length=3000)
     rubric: list[Rubric] = Field(default_factory=list, max_length=10)
     misconceptions: list[Misconception] = Field(default_factory=list, max_length=10)
+    points: int | None = Field(None, ge=1, le=100)  # 비우면 배점을 바꾸지 않는다.
 
 
 def _item_row(con, item_id: int):
@@ -395,7 +469,9 @@ def add_item(set_id: int, body: NewItem):
     objective = body.objective.strip() or next(iter(lesson["objectives"]), lesson["title"])
     item = generate.make_item(Index(pages), lesson, {**body.model_dump(), "objective": objective}, previous)
     with db.connect() as con:
-        return {"id": _append(con, set_id, item)}
+        made = _append(con, set_id, item)
+    check_leaks(set_id, quiet=True)
+    return {"id": made}
 
 
 class OwnItem(ItemEdit):
@@ -412,7 +488,7 @@ def add_own_item(set_id: int, body: OwnItem):
     with db.connect() as con:
         _room(con, set_id)
         source = {"page_id": 0, "file": "직접 작성", "no": "", "unit": "", "quote": ""}
-        return {"id": _append(con, set_id, {**body.model_dump(), "notes": [], "edited": True, "source": source})}
+        return {"id": _append(con, set_id, {**body.model_dump(exclude_none=True), "notes": [], "edited": True, "source": source})}
 
 
 @app.put("/api/items/{item_id}")
@@ -422,11 +498,14 @@ def edit_item(item_id: int, body: ItemEdit):
         _not_in_exam(con, row["set_id"])
         data = json.loads(row["data"])
         _check_item(data["type"], body)
-        data.update(body.model_dump())
+        old = dict(data)
+        data.update(body.model_dump(exclude_none=True))
+        if data["type"] == "essay" and data.get("points"):
+            data["points"] = points.of(data)  # 서술형 배점은 채점 기준을 따라간다.
         data["notes"] = []  # 교사가 확인하고 고친 문항이다.
         data["edited"] = True
         con.execute("UPDATE item SET data=? WHERE id=?", (db.dumps(data), item_id))
-        exam.regrade(con, row["set_id"], {**data, "id": item_id})
+        exam.regrade(con, row["set_id"], {**data, "id": item_id}, old)
     return {"ok": True}
 
 
@@ -453,8 +532,11 @@ def regenerate_item(item_id: int):
     with db.connect() as con:
         _item_row(con, item_id)
         _not_in_exam(con, row["set_id"])
+        if old.get("points"):
+            points.put(item, points.of(old))
         con.execute("UPDATE item SET data=? WHERE id=?", (db.dumps(item), item_id))
         exam.drop_item(con, row["set_id"], item_id)
+    check_leaks(row["set_id"], quiet=True)
     return {"ok": True}
 
 

@@ -194,12 +194,16 @@ def drop_item(con, set_id: int, item_id: int) -> None:
             con.execute("UPDATE entry SET answers=? WHERE id=?", (db.dumps(e["answers"]), e["id"]))
 
 
-def regrade(con, set_id: int, item: dict) -> None:
-    """정답을 바로잡으면 컴퓨터로 본 학생의 그 문항을 다시 채점한다."""
+def regrade(con, set_id: int, item: dict, old: dict) -> None:
+    """정답을 바로잡으면 컴퓨터로 본 학생의 그 문항을 다시 채점한다.
+
+    예전 정답과 같아 저절로 맞다고 했던 답이 새 정답과 다르면, 교사가 다시 정하도록 채점하지 않은 것으로 되돌린다.
+    """
     given = {e["name"]: e["answers"].get(str(item["id"])) for e in entries(con, set_id) if e["submitted"]}
 
     def change(student):
-        if student["name"] in given and grade(item, given[student["name"]]) is not None:
+        answer = given.get(student["name"])
+        if grade(item, answer) is not None or grade(old, answer) == 1:
             student["marks"].pop(str(item["id"]), None)
     _change_marks(con, set_id, change)
 
@@ -297,7 +301,7 @@ def paper(chaeum_seat: str | None = Cookie(None)):
            "submitted": bool(entry["submitted"]), "open": bool(exam["open"]), "items": []}
     if not entry["submitted"] and not exam["begun"]:  # 시작하기 전에는 문항을 보내지 않는다.
         return {**out, "waiting": True, "room": entry["room"], "count": len(qset["items"]), "minutes": exam["minutes"]}
-    shown = {"id", "type", "form", "question", "choices"}
+    shown = {"id", "type", "form", "question", "choices", "points", "pointed"}
     if not entry["submitted"]:
         out["left"] = _left(exam)
         out["answers"] = entry["answers"]
@@ -405,9 +409,9 @@ def address() -> str:
 
 
 def resume() -> None:
-    """채움을 껐다 켰을 때 열어 둔 시험이 있으면 학생 서버도 다시 켠다."""
+    """채움을 껐다 켰을 때 열어 둔 시험이나 학생이 결과를 볼 시험이 있으면 학생 서버도 다시 켠다."""
     with db.connect() as con:
-        waiting = con.execute("SELECT 1 FROM exam WHERE open=1").fetchone()
+        waiting = con.execute("SELECT 1 FROM exam WHERE open=1 OR show=1").fetchone()
     if waiting:
         try:
             serve()
