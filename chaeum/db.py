@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS page(
 CREATE TABLE IF NOT EXISTS qset(
   id INTEGER PRIMARY KEY AUTOINCREMENT, lesson_id INTEGER NOT NULL REFERENCES lesson(id) ON DELETE CASCADE,
   title TEXT NOT NULL, status TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
-  total INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', created TEXT NOT NULL);
+  total INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS item(
   id INTEGER PRIMARY KEY AUTOINCREMENT, set_id INTEGER NOT NULL REFERENCES qset(id) ON DELETE CASCADE,
   pos INTEGER NOT NULL, data TEXT NOT NULL);
@@ -58,10 +58,9 @@ def init() -> None:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as con:
         con.executescript(SCHEMA)
-        have = [r["name"] for r in con.execute("PRAGMA table_info(lesson)")]
-        for column in ("notice", "unit"):  # 나중에 생긴 칸
-            if column not in have:
-                con.execute(f"ALTER TABLE lesson ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        for table, column in (("lesson", "notice"), ("lesson", "unit"), ("qset", "scope")):  # 나중에 생긴 칸
+            if column not in [r["name"] for r in con.execute(f"PRAGMA table_info({table})")]:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         # 생성 도중 서버가 꺼진 평가지는 만들어진 문항까지만 남긴다.
         con.execute("UPDATE qset SET status='stopped', message='서버가 꺼져 생성이 중단되었습니다.' "
                     "WHERE status='running'")
@@ -84,6 +83,14 @@ def lesson(con, lesson_id: int) -> dict | None:
 
 def pages(con, lesson_id: int) -> list[dict]:
     return [dict(r) for r in con.execute("SELECT * FROM page WHERE lesson_id=? ORDER BY id", (lesson_id,))]
+
+
+def scoped(pages: list[dict], scope: str) -> list[dict]:
+    """평가지의 출제 범위(첫 쪽과 끝 쪽의 id)에 드는 쪽만 남긴다. 범위가 없으면 전체."""
+    if not scope:
+        return pages
+    first, last = json.loads(scope)
+    return [p for p in pages if first <= p["id"] <= last] or pages
 
 
 def items(con, set_id: int) -> list[dict]:

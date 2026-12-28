@@ -8,7 +8,7 @@ const MIXES = { easy: ["기초 위주", { 하: 5, 중: 4, 상: 1 }], even: ["고
 
 let external = ""; // 외부 API 를 쓸 때 자료가 전송되는 곳
 let lesson = null, set = null, route = {}, timer = 0, token = 0;
-let selected = null, editing = null, level = "하";
+let selected = null, editing = null, level = "하", draftItem = null; // draftItem 은 교사가 새로 쓰는 문항
 const busy = new Set(); // 진행 중인 모델 작업. 화면을 다시 그려도 버튼 상태가 유지된다.
 
 // ── 공통 ──
@@ -28,7 +28,7 @@ function openBox(html) {
   box.innerHTML = html;
   box.returnValue = "";
   box.showModal();
-  return new Promise((done) => box.addEventListener("close", () => done(box.returnValue === "yes"), { once: true }));
+  return new Promise((done) => box.addEventListener("close", () => done(box.returnValue), { once: true }));
 }
 const confirmBox = (title, text, action) => openBox(`<form method="dialog"><h2>${esc(title)}</h2><p>${esc(text)}</p><div class="row">
   <button class="btn" value="">취소</button><button class="btn danger" value="yes">${esc(action)}</button></div></form>`);
@@ -71,6 +71,7 @@ const DOTS = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor
 const menu = (label, items, face = "") => `<details class="menu"><summary class="btn ${face ? "" : "icon"}" ${face ? "" : `aria-label="${esc(label)}"`}>${face || DOTS}</summary><div>${items.map(([act, name, attrs = ""]) =>
   `<button type="button" data-act="${act}" ${attrs}>${name}</button>`).join("")}</div></details>`;
 const ARROW = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>';
+const UPLOAD = '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M12 18v-6M9.5 14.5 12 12l2.5 2.5"/></svg>';
 // 내려받기 메뉴. views 는 [화면, 이름] 목록이다. 같은 내용을 PDF 로 받거나 바로 인쇄한다.
 const downloads = (views) => busy.has("pdf") ? '<button type="button" class="btn busy" disabled>PDF 만드는 중</button>'
   : menu("다운로드", [...views.map(([v, name]) => ["pdf", `${name} PDF`, `data-view="${v}"`]),
@@ -99,6 +100,11 @@ async function drawModel() {
   const el = $("#model");
   el.className = "model" + (s.ready ? "" : " off");
   el.textContent = s.ready ? (s.provider === "ollama" ? "이 컴퓨터의 AI 사용 중" : `${s.host}로 자료 전송 중`) : s.message;
+  if (s.asleep) {
+    el.insertAdjacentHTML("beforeend", ` <button type="button" class="btn small">${busy.has("wake") ? "켜는 중" : "켜기"}</button>`);
+    $("button", el).disabled = busy.has("wake");
+    $("button", el).onclick = () => work("wake", async () => { await api("/wake", "POST"); toast("AI를 켰습니다."); }, () => drawModel().catch(() => {}));
+  }
   return s;
 }
 
@@ -109,12 +115,12 @@ async function drawSettings(mine) {
   document.title = "설정 - 채움";
   main.innerHTML = `<div class="start stack"><h1>설정</h1>
     <form class="card stack" id="conf"><h2>평가지와 채점</h2>
-      <label class="field"><span>학교 이름</span><input type="text" name="school" maxlength="40" value="${esc(conf.school)}" placeholder="적어 두면 인쇄물 위쪽에 함께 나옵니다"></label>
+      <label class="field"><span>학교 이름 <small>선택</small></span><input type="text" name="school" maxlength="40" value="${esc(conf.school)}" placeholder="예: 한빛중학교"></label>
       <div class="field"><span>성취도 기준</span><div class="cut"><label>상 <input type="number" name="high" min="1" max="100" value="${conf.high}">점 이상</label><label>중 <input type="number" name="mid" min="0" max="99" value="${conf.mid}">점 이상</label></div>
-        <p class="muted">아직 결과를 입력하지 않은 평가지에 적용됩니다. 평가지마다 결과 화면에서 따로 바꿀 수 있습니다.</p></div>
-      <div><button class="btn primary">저장</button></div></form>
+        <p class="muted">새 평가지부터 적용됩니다.</p></div>
+      <div class="end"><button class="btn primary">저장</button></div></form>
     <section class="card stack"><h2>저장한 반 명단</h2>${rosters.length ? `<ul class="files">${rosters.map((r, i) => `<li><span><b>${esc(r.name)}</b> <span class="muted">${r.students.length}명</span></span>
-      <button type="button" class="btn small danger" data-act="roster-del" data-i="${i}" aria-label="${esc(r.name)} 명단 삭제">삭제</button></li>`).join("")}</ul>` : '<p class="muted">결과 화면에서 출석부를 불러올 때 반 이름을 적으면 여기에 모입니다.</p>'}</section>
+      <button type="button" class="btn small danger" data-act="roster-del" data-i="${i}" aria-label="${esc(r.name)} 명단 삭제">삭제</button></li>`).join("")}</ul>` : '<p class="muted">저장한 명단이 없습니다.</p>'}</section>
     <section class="card stack"><h2>AI</h2><dl class="facts"><div><dt>상태</dt><dd>${esc(ai.ready ? "준비됨" : ai.message)}</dd></div><div><dt>모델</dt><dd>${esc(ai.model || "-")}</dd></div>
       <div><dt>실행 위치</dt><dd>${ai.provider === "ollama" ? "이 컴퓨터. 수업자료가 밖으로 나가지 않습니다." : `${esc(ai.host)}. 수업자료의 글이 전송됩니다.`}</dd></div></dl>
       ${ai.models.length > 1 || (ai.models.length && !ai.ready) ? `<label class="field"><span>생성 방식</span><select id="ai">${ai.ready ? "" : "<option selected disabled>골라 주세요</option>"}${ai.models.map((m) =>
@@ -128,32 +134,32 @@ async function drawSettings(mine) {
   if ($("#ai")) $("#ai").onchange = guard(async (e) => {
     await api("/model", "PUT", { model: e.target.value });
     await drawSettings(token);
-    toast("생성 방식을 바꿨습니다. 처음 한 번은 모델을 불러오느라 1~2분 걸릴 수 있습니다.");
+    toast("생성 방식을 바꿨습니다. 처음에는 1~2분 걸릴 수 있습니다.");
   });
 }
 
 // ── 새 수업 ──
 function showExternal() {
   $("#external").hidden = !external;
-  $("#external").textContent = `외부 AI를 쓰고 있습니다. 올린 수업자료의 글이 ${external}로 전송됩니다. 외부로 나가면 안 되는 자료는 올리지 마세요.`;
+  $("#external").textContent = `외부 AI 사용 중. 자료의 글이 ${external}로 전송됩니다.`;
 }
 function drawStart() {
   document.title = "채움";
   let files = [];
   main.innerHTML = `<div class="start"><header><h1>수업자료를 올리면 형성평가를 만듭니다</h1>
-    <p>문항과 해설, 예상 오답, 성취도별 보강 지도안까지 자료에 적힌 내용으로만 만듭니다.</p></header>
+    <p>문항, 해설, 보강 지도안까지 한 번에 준비합니다.</p></header>
     <form class="card stack">
-      <label class="drop"><b>파일을 끌어다 놓거나 눌러서 고르기</b><span class="muted">PDF, PPTX, HWP, HWPX, DOCX, TXT (파일당 50MB까지)</span>
+      <label class="drop">${UPLOAD}<b>파일을 끌어 놓거나 눌러서 선택</b><span class="muted">PDF, PPTX, HWP, HWPX, DOCX, TXT</span>
         <input type="file" multiple accept=".pdf,.pptx,.docx,.hwp,.hwpx,.txt,.md"></label>
       <p class="notice" id="external" style="margin:0" hidden></p>
       <ul class="files" hidden></ul>
-      <label class="field"><span>수업 제목</span><input type="text" name="title" maxlength="100" placeholder="비워 두면 파일 이름을 씁니다"></label>
+      <label class="field"><span>수업 제목 <small>선택</small></span><input type="text" name="title" maxlength="100" placeholder="예: 광합성과 호흡"></label>
       ${gradeField("")}
       <div class="two">
         <label class="field"><span>과목</span><input type="text" name="subject" maxlength="40" placeholder="예: 과학"></label>
-        <label class="field"><span>단원 또는 주차</span><input type="text" name="unit" maxlength="40" placeholder="예: 3단원, 5주차"></label></div>
-      <label class="field"><span>학습목표</span><textarea name="objectives" rows="3" placeholder="한 줄에 하나씩 적습니다. 비워 두면 자료를 읽고 제안합니다."></textarea></label>
-      <div><button class="btn primary">수업 만들기</button></div></form></div>`;
+        <label class="field"><span>단원 또는 주차</span><input type="text" name="unit" maxlength="40" placeholder="예: 3단원"></label></div>
+      <label class="field"><span>학습목표 <small>선택</small></span><textarea name="objectives" rows="3" placeholder="예: 광합성에 필요한 요소를 설명할 수 있다"></textarea></label>
+      <div class="end"><button class="btn primary">수업 만들기</button></div></form></div>`;
   const form = $("form", main), drop = $(".drop", main), input = $("input[type=file]", main), list = $(".files", main);
   const grade = wireGrade(form);
   showExternal();
@@ -215,6 +221,7 @@ const analyze = (id) => work("analyze" + id, async () => {
   const goals = $("#goals") ? readGoals() : typed;
   if (goals?.length) fresh.objectives = goals;
   lesson = fresh;
+  drawSide().catch(() => {});
   if (out.kept) toast("핵심 개념을 정리했습니다. 적어 둔 학습목표는 그대로 두었습니다.");
 }, () => { if (lesson?.id === id && route.tab === "source") drawSource(); });
 
@@ -225,31 +232,35 @@ const saveGoals = guard(async () => {
   await api(`/lessons/${id}`, "PATCH", { objectives: values });
 });
 const goalRow = (value, i) => `<li><b class="num">${i + 1}</b><textarea rows="1" maxlength="200" aria-label="학습목표 ${i + 1}">${esc(value)}</textarea>
-  <button type="button" class="btn small" data-act="goal-del" aria-label="학습목표 ${i + 1} 지우기">지우기</button></li>`;
-let form = { choice: 5, ox: 2, short: 2, essay: 1, mix: "even", variety: true, title: "" }, conceptOn = null;
+  <button type="button" class="btn small" data-act="goal-del" aria-label="학습목표 ${i + 1} 지우기" title="지우기">✕</button></li>`;
+let form = { choice: 5, ox: 2, short: 2, essay: 1, mix: "even", variety: true, title: "", from: 0, to: 0 }, conceptOn = null;
 
+const pageName = (p) => `${new Set(lesson.pages.map((x) => x.file)).size > 1 ? esc(p.file.length > 14 ? p.file.slice(0, 13) + "…" : p.file) + " " : ""}${p.no}${esc(p.unit)}`;
 function drawSource() {
   const key = "analyze" + lesson.id, waiting = busy.has(key);
   const goals = lesson.objectives.length ? lesson.objectives : waiting ? [] : [""];
   frame(`<div class="prep"><div class="stack">
     <section class="card stack"><div class="between"><h2>학습목표</h2>${lesson.concepts.length || waiting ? "" : button(key, "자료에서 제안받기", "", 'data-act="analyze"', "small")}</div>
-      ${waiting ? '<p class="muted">자료를 읽고 핵심 개념과 학습목표를 정리하고 있습니다.</p>' : ""}
+      ${waiting ? '<p class="muted">자료를 읽고 있습니다.</p>' : ""}
       <div><ol class="goals" id="goals">${goals.map(goalRow).join("")}</ol>
       <button type="button" class="btn small" data-act="goal-add">목표 추가</button></div></section>
     <form class="card stack" id="make"><h2>평가지 만들기</h2>
-      <label class="field"><span>평가지 제목</span><input type="text" name="title" maxlength="100" value="${esc(form.title)}" placeholder="비워 두면 형성평가 ${lesson.sets.length + 1}"></label>
+      <label class="field"><span>평가지 제목 <small>선택</small></span><input type="text" name="title" maxlength="100" value="${esc(form.title)}" placeholder="예: 형성평가 ${lesson.sets.length + 1}"></label>
       <div class="counts">${Object.entries(TYPES).map(([k, name]) => `<label class="field"><span>${name}</span>
         <input type="number" name="${k}" min="0" max="${k === "essay" ? 10 : 20}" value="${form[k]}" inputmode="numeric"></label>`).join("")}</div>
-      <label class="check"><input type="checkbox" name="variety" ${form.variety ? "checked" : ""}><span>객관식 유형 섞기<small>'옳지 않은 것은?'과 &lt;보기&gt;에서 ㄱ, ㄴ, ㄷ을 모두 고르는 문항을 함께 냅니다.</small></span></label>
+      <label class="check"><input type="checkbox" name="variety" ${form.variety ? "checked" : ""}><span>객관식 유형 섞기<small>예: 옳지 않은 것 고르기, &lt;보기&gt;에서 모두 고르기</small></span></label>
+      ${lesson.pages.length > 1 ? `<div class="field"><span>출제 범위</span><div class="range">${["from", "to"].map((k) => `<select name="${k}" aria-label="${k === "from" ? "범위 시작" : "범위 끝"}">${lesson.pages.map((p, i) =>
+        `<option value="${p.id}" ${(form[k] || lesson.pages.at(k === "from" ? 0 : -1).id) === p.id ? "selected" : ""}>${pageName(p)}${k === "from" && !i ? " (처음)" : k === "to" && i === lesson.pages.length - 1 ? " (끝)" : ""}</option>`).join("")}</select>`).join("<span>부터</span>")}<span>까지</span></div>
+        <p class="muted" id="range-note"></p></div>` : ""}
       <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend class="label" style="padding:0;margin-bottom:6px">난이도</legend><div class="mixbar">
         ${Object.entries(MIXES).map(([k, [name, m]]) => `<label><input type="radio" name="mix" value="${k}" ${form.mix === k ? "checked" : ""}>
           <span>${name}<small class="num">하${m.하} 중${m.중} 상${m.상}</small></span></label>`).join("")}</div></fieldset>
-      <div class="row"><button class="btn primary ${busy.has("make") ? "busy" : ""}" ${busy.has("make") || waiting ? "disabled" : ""}>문항 만들기</button>
+      <div class="between"><button class="btn primary ${busy.has("make") ? "busy" : ""}" ${busy.has("make") || waiting ? "disabled" : ""}>문항 만들기</button>
         <span class="muted num" id="total"></span></div></form></div>
     <section class="card stack"><h2>수업자료</h2>
       ${lesson.notice ? `<p class="notice" style="margin:0;white-space:pre-line">${esc(lesson.notice)}</p>` : ""}
       ${lesson.concepts.length ? `<div class="concepts">${lesson.concepts.map((c, i) => `<button type="button" data-act="concept" data-i="${i}" aria-pressed="${conceptOn === i}">${esc(c.name)}</button>`).join("")}</div>
-        <p class="concept-note muted" id="note">핵심 개념을 누르면 자료에서 찾아 보여줍니다.</p>` : ""}
+        <p class="concept-note muted" id="note">개념을 누르면 본문에서 찾아 줍니다.</p>` : ""}
       <div class="reader" id="reader" tabindex="0" aria-label="수업자료 본문">${lesson.pages.map((p) => `<section data-page="${p.id}"><span class="muted">${esc(p.file)} ${p.no}${esc(p.unit)}</span><p>${esc(p.text)}</p></section>`).join("")}</div>
     </section></div>`);
   if (conceptOn !== null && lesson.concepts[conceptOn]) showConcept(conceptOn, false);
@@ -259,6 +270,11 @@ function drawSource() {
     form.mix = make.elements.mix.value;
     form.title = make.elements.title.value;
     form.variety = make.elements.variety.checked;
+    if (make.elements.from) {
+      form.from = +make.elements.from.value; form.to = +make.elements.to.value;
+      const part = form.from !== lesson.pages[0].id || form.to !== lesson.pages.at(-1).id;
+      $("#range-note").textContent = form.from > form.to ? "시작이 끝보다 뒤에 있습니다." : part ? "학습목표도 범위에 맞는지 확인해 주세요." : "";
+    }
     const n = Object.keys(TYPES).reduce((a, k) => a + form[k], 0);
     $("#total").textContent = `모두 ${n}문항`;
     return n;
@@ -271,11 +287,13 @@ function drawSource() {
     e.preventDefault();
     const total = read();
     if (!readGoals().length) return toast("학습목표를 하나 이상 적어 주세요.", true);
+    if (form.from > form.to) return toast("출제 범위의 시작이 끝보다 뒤에 있습니다.", true);
     if (total < 1 || total > 30) return toast("문항은 1개에서 30개까지 만들 수 있습니다.", true);
     await saveGoals();
     await work("make", async () => {
       const { choice, ox, short, essay } = form;
-      const { id } = await api(`/lessons/${lesson.id}/sets`, "POST", { counts: { choice, ox, short, essay }, mix: MIXES[form.mix][1], variety: form.variety, title: form.title });
+      const { id } = await api(`/lessons/${lesson.id}/sets`, "POST", { counts: { choice, ox, short, essay }, mix: MIXES[form.mix][1], variety: form.variety, title: form.title,
+        ...(form.from ? { scope: [form.from, form.to] } : {}) });
       form.title = "";
       selected = editing = null;
       go(lesson.id, "quiz", id);
@@ -304,8 +322,8 @@ function itemBody(it) {
     <span>${esc(c)}${i === it.answer ? "" : why[i + 1] ? `<small>${esc(why[i + 1])}</small>` : ""}</span></li>`).join("")}</ol>`;
   else if (it.type === "ox") answer = `<div class="ox">${["O", "X"].map((v) => `<i class="${v === it.answer ? "right" : ""}">${v}</i>`).join("")}</div>`;
   else answer = `<p class="answer">${it.type === "essay" ? "모범답안: " : "정답: "}${esc(it.answer)}${it.accepted.length ? ` <span class="muted">(인정하는 답: ${it.accepted.map(esc).join(", ")})</span>` : ""}</p>`;
-  const wrong = it.type === "choice" ? "" : it.misconceptions.map((m) => `<li>${it.type === "ox" ? "" : `<b>${esc(m.answer)}</b>: `}${esc(m.reason)}</li>`).join("");
-  return `${answer}<dl class="more"><div><dt>해설</dt><dd>${esc(it.explanation)}</dd></div>
+  const wrong = it.type === "choice" ? "" : it.misconceptions.map((m) => `<li>${it.type === "ox" ? "" : `<b>${esc(m.answer.replace(/\.$/, ""))}</b>: `}${esc(m.reason)}</li>`).join("");
+  return `${answer}<dl class="more">${it.explanation ? `<div><dt>해설</dt><dd>${esc(it.explanation)}</dd></div>` : ""}
     ${it.rubric.length ? `<div><dt>채점 기준</dt><dd><ul>${it.rubric.map((r) => `<li>${esc(r.criterion)} (${r.points}점)</li>`).join("")}</ul></dd></div>` : ""}
     ${wrong ? `<div><dt>예상 오답과 까닭</dt><dd><ul>${wrong}</ul></dd></div>` : ""}</dl>`;
 }
@@ -321,9 +339,9 @@ function itemCard(it, i) {
     ${questionHtml(it)}${itemBody(it)}
     ${it.notes.length ? `<div class="warn"><b>검토 필요</b><ul>${it.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
       <button type="button" class="btn small" data-act="confirm">확인했습니다</button></div>` : ""}
-    <div class="acts"><button type="button" class="btn small" data-act="evidence">근거 보기</button>
+    <div class="acts">${it.source.quote ? '<button type="button" class="btn small" data-act="evidence">근거 보기</button>' : ""}
       <button type="button" class="btn small" data-act="edit" ${lock ? "disabled" : ""}>수정</button>
-      ${button(key, "다시 만들기", "만드는 중", `data-act="again" ${set.status === "running" ? "disabled" : ""}`, "small")}
+      ${it.source.quote && button(key, "다시 만들기", "만드는 중", `data-act="again" ${set.status === "running" ? "disabled" : ""}`, "small")}
       ${menu(`${i + 1}번 문항 메뉴`, [["up", "위로 옮기기", i === 0 || lock ? "disabled" : ""], ["down", "아래로 옮기기", i === last || lock ? "disabled" : ""], ["remove", "문항 삭제", `class="danger" ${lock ? "disabled" : ""}`]])}</div></div></article>`;
 }
 function editForm(it) {
@@ -346,21 +364,21 @@ function evidencePane() {
     <p class="muted">${esc(it.source.file)} ${it.source.no}${esc(it.source.unit)}</p><p class="text">${highlight(page?.text ?? it.source.quote, it.source.quote.split("\n"))}</p></aside>`;
 }
 function remain() {
-  if (!set.done) return "첫 문항은 모델을 불러오느라 1~2분 더 걸릴 수 있습니다.";
+  if (!set.done) return "첫 문항은 1~2분 더 걸릴 수 있습니다.";
   const seconds = ((Date.now() - new Date(set.created)) / 1000 / set.done) * (set.total - set.done);
   return seconds < 60 ? "1분 안에 끝납니다." : `약 ${Math.ceil(seconds / 60)}분 남았습니다.`;
 }
 function drawQuiz() {
   const kept = $(".evidence")?.scrollTop ?? 0;
-  if (!set) return frame(noSet("아직 평가지가 없습니다", "자료 화면에서 문항 수와 난이도를 정하면 평가지를 만들 수 있습니다."));
+  if (!set) return frame(noSet("아직 평가지가 없습니다", "문항 수와 난이도를 정해 만들어 보세요."));
   const running = set.status === "running", check = set.items.filter((it) => it.notes.length).length;
   frame(`${setHead(set.items.length && !running ? downloads([["student", "시험지(학생용)"], ["teacher", "정답과 해설(교사용)"]]) : "")}
     ${set.items.length ? `<div class="seg" role="group" aria-label="보기 방식"><button type="button" data-act="view" data-plain="" aria-pressed="${!plain}">해설까지 보기</button><button type="button" data-act="view" data-plain="1" aria-pressed="${plain}">문제만 보기</button></div>` : ""}
     ${running ? `<div class="progress"><div class="between"><b class="num">${set.total}문항 중 ${set.done}문항을 마쳤습니다</b><button type="button" class="btn small" data-act="stop">멈추기</button></div>
-      <progress max="${set.total}" value="${set.done}" aria-label="문항 생성 진행"></progress><p class="muted">${remain()} 문항마다 자료에서 근거 문장을 정하고, 정답을 가린 채 다시 풀어 확인합니다. 다른 화면을 보고 있어도 계속 만듭니다.</p></div>` : ""}
+      <progress max="${set.total}" value="${set.done}" aria-label="문항 생성 진행"></progress><p class="muted">${remain()}</p></div>` : ""}
     ${!running && set.message ? `<p class="notice">${esc(set.message)}</p>` : ""}
-    ${!running && check ? `<p class="notice"><b class="num">${check}개 문항</b>은 자동 확인에서 걸렸습니다. 문항 아래 표시를 읽고 확인해 주세요.</p>` : ""}
-    ${set.items.length ? `<div class="quiz ${selected && !plain ? "split" : ""}"><div class="stack">${set.items.map(itemCard).join("")}</div>${evidencePane()}</div>` : running ? "" : `<div class="empty"><h2>문항이 없습니다</h2><p>자료 화면에서 다시 만들어 주세요.</p><a class="btn primary" href="#/${lesson.id}/source">자료 화면으로</a></div>`}`);
+    ${!running && check ? `<p class="notice"><b class="num">${check}개 문항</b>은 검토가 필요합니다.</p>` : ""}
+    ${set.items.length ? `<div class="quiz ${selected && !plain ? "split" : ""}"><div class="stack">${set.items.map(itemCard).join("")}${draftItem ? `<article class="item on" data-id="0"><span class="no num">${set.items.length + 1}</span>${editForm(draftItem)}</article>` : running || plain ? "" : `<div>${button("add", "문항 추가", "문항 만드는 중", 'data-act="add"')}</div>`}</div>${evidencePane()}</div>` : running ? "" : `<div class="empty"><h2>문항이 없습니다</h2><p>자료 화면에서 다시 만들어 주세요.</p><a class="btn primary" href="#/${lesson.id}/source">자료 화면으로</a></div>`}`);
   if ($(".evidence")) $(".evidence").scrollTop = kept;
 }
 async function reload() {
@@ -430,27 +448,39 @@ function rate(it) {
   const marks = set.result.students.map((s) => s.marks[it.id]).filter((m) => m === 0 || m === 1);
   return marks.length ? Math.round((marks.reduce((a, b) => a + b, 0) / marks.length) * 100) : null;
 }
+// 학습목표마다 정답률을 모아 어느 목표를 다시 가르칠지 보여 준다.
+function goalRates() {
+  const goals = new Map();
+  for (const it of set.items) if (it.objective) goals.set(it.objective, [...(goals.get(it.objective) ?? []), it]);
+  const rows = [...goals].map(([name, items]) => {
+    const marks = items.flatMap((it) => set.result.students.map((s) => s.marks[it.id])).filter((m) => m === 0 || m === 1);
+    return { name, no: items.map((it) => set.items.indexOf(it) + 1), rate: marks.length ? Math.round((marks.reduce((a, b) => a + b, 0) / marks.length) * 100) : null };
+  }).filter((r) => r.rate !== null).sort((a, b) => a.rate - b.rate);
+  if (rows.length < 2) return "";
+  return `<section class="card stack"><h2>학습목표별 정답률</h2><ul class="rates">${rows.map((r) => `<li><span>${esc(r.name)} <small class="muted num">${r.no.join(", ")}번</small></span><i aria-hidden="true"><i style="width:${r.rate}%"></i></i><b class="num">${r.rate}%</b></li>`).join("")}</ul></section>`;
+}
 function drawResult() {
-  if (!set) return frame(noSet("아직 평가지가 없습니다", "평가지를 만들어 학생들이 푼 뒤 결과를 입력합니다."));
+  if (!set) return frame(noSet("아직 평가지가 없습니다", "평가지를 만든 뒤 결과를 입력할 수 있습니다."));
   const { students, cut } = set.result, items = set.items;
   const levels = students.map((s) => levelOf(score(s, items), cut));
   const left = $(".scroll")?.scrollLeft ?? 0;
   const scores = students.map((s) => score(s, items)).filter((v) => v !== null);
-  frame(`<div class="stack">${setHead()}
-      ${students.length ? `<div class="cut"><label>상 <input type="number" id="high" min="1" max="100" value="${cut.high}">점 이상</label><label>중 <input type="number" id="mid" min="0" max="99" value="${cut.mid}">점 이상</label></div>` : ""}
+  frame(`<div class="stack">${setHead(students.length && items.length ? button("xlsx", `${ARROW}엑셀로 받기`, "만드는 중", 'data-act="xlsx"') : "")}
+      ${students.length ? `<div class="cut"><label>상 <input type="number" id="high" min="1" max="100" value="${cut.high}">점 이상</label><label>중 <input type="number" id="mid" min="0" max="99" value="${cut.mid}">점 이상</label>${items.length && students.some((s) => items.some((it) => s.marks[it.id] === undefined)) ? '<button type="button" class="btn" data-act="fill-right">빈칸을 모두 맞음으로</button>' : ""}</div>` : ""}
     ${students.length && items.length ? `<div class="summary"><div><span class="muted">평균</span> <b class="num">${scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : "-"}</b>점</div>${[...LEVELS].reverse().map((lv) => `<div><span class="level ${lv}">${lv}</span> <b class="num">${levels.filter((x) => x === lv).length}</b>명</div>`).join("")}</div>
     <div class="scroll" tabindex="0" aria-label="채점표"><table class="grid"><thead><tr><th>학생</th>${items.map((it, i) => `<th class="num" title="${esc(it.question)}">${i + 1}</th>`).join("")}<th>점수</th><th>성취도</th><th></th></tr></thead>
       <tbody>${students.map((s, r) => `<tr><th title="${esc(s.name)}">${esc(s.name)}</th>${items.map((it, i) => { const m = s.marks[it.id]; return `<td><button type="button" class="mark ${m === 1 ? "ok" : m === 0 ? "no" : ""}" data-act="mark" data-r="${r}" data-item="${it.id}" aria-label="${esc(s.name)} ${i + 1}번 ${m === 1 ? "맞음" : m === 0 ? "틀림" : "채점 전"}">${m === 1 ? "○" : m === 0 ? "✕" : ""}</button></td>`; }).join("")}
         <td class="num">${score(s, items) ?? "-"}</td><td>${levels[r] ? `<span class="level ${levels[r]}">${levels[r]}</span>` : "-"}</td>
         <td><button type="button" class="text" data-act="all-right" data-r="${r}">모두 맞음</button> <button type="button" class="text danger" data-act="student-del" data-r="${r}">삭제</button></td></tr>`).join("")}</tbody>
       <tfoot><tr><th>정답률</th>${items.map((it) => { const v = rate(it); return `<td class="num">${v === null ? "-" : v + "%"}</td>`; }).join("")}<td></td><td></td><td></td></tr></tfoot></table></div>
-    <p class="muted">칸을 누를 때마다 맞음, 틀림, 채점 전 순서로 바뀌고 자동으로 저장됩니다. 학생 이름은 채움 폴더 안에만 저장되며 AI에 보내지 않습니다.</p>` : ""}
+    ${goalRates()}
+    <p class="muted">칸을 누르거나 O, X 키로 채점합니다. 자동으로 저장되고, 학생 이름은 AI에 보내지 않습니다.</p>` : ""}
     <form class="card stack" id="add"><div class="between"><h2>학생 명단</h2>
         <label class="btn pickfile ${busy.has("roster") ? "busy" : students.length || draft.names ? "" : "primary"}">${busy.has("roster") ? "읽는 중" : "출석부 불러오기"}<input type="file" ${busy.has("roster") ? "disabled" : ""} accept=".xlsx,.xlsm,.xls,.csv,.txt,.hwp,.hwpx,.docx,.pdf"></label></div>
       ${rosters.length ? `<div><span class="label">저장한 반</span><div class="rosters" style="margin-top:6px">${rosters.map((r, i) => `<span><button type="button" data-act="roster-use" data-i="${i}">${esc(r.name)} (${r.students.length}명)</button><button type="button" data-act="roster-del" data-i="${i}" aria-label="${esc(r.name)} 명단 삭제">삭제</button></span>`).join("")}</div></div>` : ""}
-      <label class="field"><span>번호와 이름</span><textarea name="names" rows="${draft.names ? 10 : 4}" placeholder="출석부 파일을 불러오면 여기에 채워집니다. 한 줄에 한 명씩 직접 적거나 엑셀에서 복사해 붙여도 됩니다.">${esc(draft.names)}</textarea></label>
-      <label class="field"><span>반 이름</span><input type="text" name="room" maxlength="40" value="${esc(draft.room)}" placeholder="적어 두면 다음 평가지에서 바로 불러옵니다. 예: 2학년 3반"></label>
-      <div><button class="btn ${draft.names || !students.length ? "primary" : ""}">학생 넣기</button></div></form></div>`);
+      <label class="field"><span>번호와 이름 <small>한 줄에 한 명</small></span><textarea name="names" rows="${draft.names ? 10 : 4}" placeholder="예: 1 김하늘">${esc(draft.names)}</textarea></label>
+      <label class="field"><span>반 이름 <small>선택</small></span><input type="text" name="room" maxlength="40" value="${esc(draft.room)}" placeholder="예: 2학년 3반"></label>
+      <div class="end"><button class="btn ${draft.names || !students.length ? "primary" : ""}">학생 넣기</button></div></form></div>`);
   if ($(".scroll")) $(".scroll").scrollLeft = left;
   const box = $("#add"), { names: area, room } = box.elements;
   $("input[type=file]", box).onchange = (e) => { if (e.target.files[0]) readRoster(e.target.files[0]); };
@@ -473,7 +503,7 @@ function drawResult() {
 
 // ── 보강 ──
 function drawPlan() {
-  if (!set) return frame(noSet("아직 평가지가 없습니다", "평가지의 문항과 예상 오답을 바탕으로 성취도별 보강 지도안을 만듭니다."));
+  if (!set) return frame(noSet("아직 평가지가 없습니다", "평가지를 만든 뒤 지도안을 만들 수 있습니다."));
   const plan = set.plans[level], key = `plan${set.id}${level}`, { students, cut } = set.result;
   const who = students.filter((s) => levelOf(score(s, set.items), cut) === level).map((s) => s.name);
   const can = set.items.length && set.status !== "running";
@@ -484,25 +514,27 @@ function drawPlan() {
       <section><h2>다시 다룰 개념</h2><div class="focus">${plan.focus.map((f) => `<div><h3>${esc(f.concept)}</h3><p>${esc(f.explanation)}</p></div>`).join("")}</div></section>
       <section><h2>수업 순서</h2><ol class="steps">${plan.steps.map((s) => `<li><span class="min num">${s.minutes}분</span><div><h3>${esc(s.title)}</h3><p>${esc(s.activity)}</p><blockquote>${esc(s.teacher_talk)}</blockquote></div></li>`).join("")}</ol></section>
       <section><h2>보강과제</h2><ol class="tasks">${plan.tasks.map((t, i) => `<li><b class="num">${i + 1}</b><div><p>${esc(t.question)}</p><p class="hint">힌트: ${esc(t.hint)}</p><p class="answer">정답: ${esc(t.answer)}</p>${t.note ? `<p class="warn"><b>검토 필요</b> ${esc(t.note)}</p>` : ""}</div></li>`).join("")}</ol></section></article>`
-      : `<div class="empty"><h2>성취도 '${level}' 학생을 위한 지도안</h2><p>${students.length ? "입력한 결과에서 많이 틀린 문항을 중심으로 만듭니다." : "문항의 예상 오답을 바탕으로 만듭니다. 결과를 먼저 입력하면 실제로 많이 틀린 문항을 반영합니다."}</p>${button(key, "지도안 만들기", "만드는 중", `data-act="plan" ${can ? "" : "disabled"}`, "primary")}</div>`}</div>`);
+      : `<div class="empty"><h2>성취도 '${level}' 학생을 위한 지도안</h2><p>${students.length ? "많이 틀린 문항을 중심으로 만듭니다." : "예상 오답을 바탕으로 만듭니다."}${busy.has(key) ? " 3분쯤 걸립니다." : ""}</p>${button(key, "지도안 만들기", "만드는 중", `data-act="plan" ${can ? "" : "disabled"}`, "primary")}</div>`}</div>`);
 }
 
 // ── 동작 ──
 const printQuery = (path, view) => path + new URLSearchParams({ set: set.id, view, ...(view === "plan" || view === "tasks" ? { level } : {}) });
+async function save(url) {
+  const res = await fetch(url).catch(() => { throw new Error("서버에 연결할 수 없습니다. 채움이 실행 중인지 확인해 주세요."); });
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.detail ?? "파일을 만들지 못했습니다.");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(await res.blob());
+  link.download = decodeURIComponent(res.headers.get("Content-Disposition").split("''")[1]);
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  toast(`'${link.download}' 파일을 내려받았습니다.`);
+}
 const acts = {
+  xlsx: () => work("xlsx", async () => { await flush(); await save(`/api/sets/${set.id}/result.xlsx`); }, () => { if (set && route.tab === "result") drawResult(); }),
   print: (el) => { open(printQuery("/print?", el.dataset.view), "_blank"); },
   pdf: async (el) => {
     const url = printQuery(`/api/sets/${set.id}/pdf?`, el.dataset.view);
-    await work("pdf", async () => {
-      const res = await fetch(url).catch(() => { throw new Error("서버에 연결할 수 없습니다. 채움이 실행 중인지 확인해 주세요."); });
-      if (!res.ok) throw new Error((await res.json().catch(() => null))?.detail ?? "PDF를 만들지 못했습니다.");
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(await res.blob());
-      link.download = decodeURIComponent(res.headers.get("Content-Disposition").split("''")[1]);
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-      toast(`'${link.download}' 파일을 내려받았습니다.`);
-    }, () => { if (set && editing === null && (route.tab === "quiz" || route.tab === "plan")) draw(); });
+    await work("pdf", () => save(url), () => { if (set && editing === null && (route.tab === "quiz" || route.tab === "plan")) draw(); });
   },
   "edit-lesson": async () => {
     const next = await editBox("수업 정보 수정", [["title", "수업 제목", lesson.title, true], ["grade", "학년", lesson.grade], ["subject", "과목", lesson.subject], ["unit", "단원 또는 주차", lesson.unit]]);
@@ -519,7 +551,7 @@ const acts = {
     set.title = lesson.sets.find((s) => s.id === set.id).title = next.title;
     draw();
   },
-  view: (el) => { plain = !!el.dataset.plain; editing = null; drawQuiz(); },
+  view: (el) => { plain = !!el.dataset.plain; editing = draftItem = null; drawQuiz(); },
   "delete-lesson": async () => {
     if (!await confirmBox("수업 삭제", `'${lesson.title}' 수업을 삭제합니다. ${lesson.sets.length ? `평가지 ${lesson.sets.length}개와 학생 결과도 같이 지워지고 다시 살릴 수 없어요.` : "다시 살릴 수 없어요."}`, "삭제")) return;
     await api(`/lessons/${lesson.id}`, "DELETE");
@@ -553,8 +585,32 @@ const acts = {
     selected = null; drawQuiz();
     $(`.item[data-id="${id}"] [data-act=evidence]`)?.focus();
   },
-  edit: (_el, it) => { editing = it.id; drawQuiz(); $(".edit textarea").focus(); },
-  cancel: () => { editing = null; drawQuiz(); },
+  add: async () => {
+    const box = openBox(`<form method="dialog" class="stack"><h2>문항 추가</h2>
+      <label class="field"><span>유형</span><select name="type">${Object.entries({ ...TYPES, not: "객관식 부정형", combo: "객관식 합답형" }).map(([k, name]) => `<option value="${k}">${name}</option>`).join("")}</select></label>
+      <label class="field"><span>난이도</span><select name="difficulty">${LEVELS.map((lv) => `<option ${lv === "중" ? "selected" : ""}>${lv}</option>`).join("")}</select></label>
+      <label class="field"><span>학습목표</span><select name="objective">${lesson.objectives.map((o) => `<option value="${esc(o)}">${esc(o)}</option>`).join("")}</select></label>
+      <div class="row"><button class="btn" value="">취소</button><button class="btn" value="own">직접 쓰기</button><button class="btn primary" value="ai">AI로 만들기</button></div></form>`);
+    const how = await box, pick = Object.fromEntries($$("#dialog select").map((s) => [s.name, s.value]));
+    if (!how) return;
+    const special = pick.type in TYPES ? "" : pick.type, id = set.id;
+    if (special) pick.type = "choice";
+    if (how === "own") {
+      draftItem = { ...pick, form: special || "basic", choices: special === "combo" ? ["ㄱ", "ㄴ", "ㄱ, ㄴ", "ㄴ, ㄷ", "ㄱ, ㄴ, ㄷ"] : pick.type === "choice" ? ["", "", "", "", ""] : [],
+        question: { not: "에 대한 설명으로 옳지 않은 것은?", combo: "에 대한 설명으로 옳은 것을 <보기>에서 모두 고른 것은?\n<보기>\nㄱ. \nㄴ. \nㄷ. " }[special] ?? "", answer: pick.type === "choice" ? 0 : pick.type === "ox" ? "O" : "", accepted: [], explanation: "",
+        rubric: pick.type === "essay" ? [{ criterion: "", points: 3 }, { criterion: "", points: 2 }] : [], misconceptions: [] };
+      editing = 0; drawQuiz(); $(".edit textarea").focus();
+      return;
+    }
+    await work("add", async () => {
+      const made = await api(`/sets/${id}/items`, "POST", { ...pick, form: special || "basic" });
+      if (set?.id !== id) return;
+      await reload();
+      toast(`${set.items.findIndex((x) => x.id === made.id) + 1}번 문항을 추가했습니다.`);
+    }, () => { if (route.tab === "quiz" && set?.id === id && editing === null) drawQuiz(); });
+  },
+  edit: (_el, it) => { draftItem = null; editing = it.id; drawQuiz(); $(".edit textarea").focus(); },
+  cancel: () => { editing = draftItem = null; drawQuiz(); },
   confirm: async (_el, it) => { await api(`/items/${it.id}/confirm`, "POST"); await reload(); drawQuiz(); },
   again: async (_el, it) => {
     if (it.edited && !await confirmBox("문항 다시 만들기", "직접 수정한 문항입니다. 다시 만들면 수정한 내용이 없어져요.", "다시 만들기")) return;
@@ -576,6 +632,7 @@ const acts = {
     saveResult(); drawResult();
     $(`.mark[data-r="${el.dataset.r}"][data-item="${id}"]`).focus({ preventScroll: true });
   },
+  "fill-right": () => { set.result.students.forEach((s) => set.items.forEach((it) => { s.marks[it.id] ??= 1; })); saveResult(); drawResult(); },
   "all-right": (el) => { const s = set.result.students[+el.dataset.r]; set.items.forEach((it) => (s.marks[it.id] = 1)); saveResult(); drawResult(); },
   "student-del": async (el) => {
     const i = +el.dataset.r;
@@ -613,12 +670,31 @@ main.addEventListener("click", guard(async (e) => {
   const id = +el.closest(".item")?.dataset.id;
   await acts[el.dataset.act](el, set?.items.find((x) => x.id === id));
 }));
+// 채점표 키보드 입력. 한글 자판 상태의 O(ㅐ)와 X(ㅌ)도 받는다.
+main.addEventListener("keydown", (e) => {
+  const cell = e.target.closest(".mark");
+  if (!cell || e.ctrlKey || e.metaKey || e.altKey) return;
+  const cols = set.items.length, rows = set.result.students.length, cells = $$(".mark");
+  let at = cells.indexOf(cell);
+  const step = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: cols, ArrowUp: -cols }[e.key];
+  const mark = { KeyO: 1, Digit1: 1, Numpad1: 1, KeyX: 0, Digit0: 0, Numpad0: 0 }[e.code], clear = e.key === "Backspace" || e.key === "Delete";
+  if (step === undefined && mark === undefined && !clear) return;
+  e.preventDefault();
+  if (step !== undefined) at += step;
+  else {
+    const marks = set.result.students[+cell.dataset.r].marks;
+    if (clear) delete marks[cell.dataset.item]; else { marks[cell.dataset.item] = mark; at += 1; }
+    saveResult(); drawResult();
+  }
+  if (at >= 0 && at < cols * rows) $$(".mark")[at].focus();
+});
 main.addEventListener("submit", guard(async (e) => {
   if (!e.target.matches(".edit")) return;
   e.preventDefault();
   const it = set.items.find((x) => x.id === editing);
-  await api(`/items/${it.id}`, "PUT", readEdit(e.target, it));
-  editing = null;
+  if (draftItem) await api(`/sets/${set.id}/items/own`, "POST", { type: draftItem.type, difficulty: draftItem.difficulty, form: draftItem.form, objective: draftItem.objective, ...readEdit(e.target, draftItem) });
+  else await api(`/items/${it.id}`, "PUT", readEdit(e.target, it));
+  editing = draftItem = null;
   await reload(); drawQuiz();
   toast("저장했습니다.");
 }));
@@ -633,8 +709,8 @@ const navigate = guard(async () => {
   const [id, tab, setId] = location.hash.replace(/^#\/?/, "").split("/");
   const old = route;
   route = { settings: id === "settings", id: +id || null, tab: TABS.some(([k]) => k === tab) ? tab : "source" };
-  if (old.id !== route.id) conceptOn = null;
-  editing = null;
+  if (old.id !== route.id) { conceptOn = null; form.from = form.to = 0; }
+  editing = draftItem = null;
   drawSide().catch((e) => toast(e.message, true));
   $("#settings-link").toggleAttribute("aria-current", route.settings);
   if (!route.id) { lesson = set = null; if (route.settings) await drawSettings(mine); else drawStart(); return; }

@@ -36,6 +36,15 @@ section { margin-bottom: 18px; }
 section h2 { font-size: 12.5pt; margin-bottom: 6px; break-after: avoid; }
 section li, section .f { margin-bottom: 9px; break-inside: avoid; }
 .say { padding: 5px 9px; margin-top: 3px; border: 1px solid #bbb; border-radius: 4px; }
+.key { width: 100%; margin-bottom: 22px; border-collapse: collapse; table-layout: fixed; }
+.key caption { text-align: left; font-weight: 700; margin-bottom: 5px; }
+.key th, .key td { border: 1px solid #999; padding: 3px 6px; text-align: center; font-weight: 500; line-height: 1.4; }
+.key th { width: 6%; background: #efefef; font-size: 9.5pt; }
+/* 교사용은 문항이 쪽을 넘어가도 되지만 질문과 보기는 나뉘지 않는다. */
+.teacher .item { break-inside: auto; }
+.teacher .item .small:first-child, .teacher .q { break-after: avoid; }
+.teacher .note.small { break-before: avoid; }
+.teacher .choices, .teacher .view, .teacher .note { break-inside: avoid; }
 /* 시험지 */
 .sheets { width: max-content; margin: 0 auto 40px; display: grid; gap: 18px; }
 .sheet { width: 210mm; height: 297mm; padding: 13mm 13mm 9mm; background: #fff; display: flex; flex-direction: column; overflow: hidden; }
@@ -78,7 +87,7 @@ const mark = (i) => String.fromCharCode(0x2460 + i);
 
 function student(it, i) {
   // 짧은 보기는 실제 시험지처럼 한 줄에 여럿 놓는다.
-  const longest = Math.max(0, ...it.choices.map((c) => c.length)), across = longest <= 3 ? 5 : longest <= 7 ? 3 : longest <= 11 ? 2 : 1;
+  const longest = Math.max(0, ...it.choices.map((c) => c.length)), across = longest <= 3 ? 5 : longest <= 6 ? 3 : longest <= 11 ? 2 : 1;
   const body = it.type === "choice" ? `<ol class="choices n${across}">${it.choices.map((c, n) => `<li><span>${mark(n)}</span><span>${esc(c)}</span></li>`).join("")}</ol>`
     : it.type === "ox" ? '<p class="blank ox">( &nbsp;O&nbsp; , &nbsp;X&nbsp; )</p>'
     : it.type === "short" ? '<p class="blank">답: <i></i></p>' : '<div class="lines"><i></i><i></i><i></i><i></i></div>';
@@ -116,14 +125,20 @@ async function exam(set) {
   pages.forEach((p, i) => (p.textContent = `${i + 1} / ${pages.length}`));
 }
 function teacher(it, i) {
-  const wrong = it.misconceptions.map((m) => `<li>${it.type === "choice" ? mark(+m.answer - 1) : it.type === "ox" ? esc(m.answer) : `<b>${esc(m.answer)}</b>:`} ${esc(m.reason)}</li>`).join("");
+  const wrong = it.misconceptions.map((m) => `<li>${it.type === "choice" ? mark(+m.answer - 1) : it.type === "ox" ? esc(m.answer) : `<b>${esc(m.answer.replace(/\.$/, ""))}</b>:`} ${esc(m.reason)}</li>`).join("");
   return `<div class="item"><b>${i + 1}</b><div><p class="small">[${typeName(it)}, 난이도 ${it.difficulty}] ${esc(it.objective)}</p>${questionHtml(it)}
     ${it.type === "choice" ? `<ol class="choices">${it.choices.map((c, n) => `<li class="${n === it.answer ? "right" : ""}"><span>${mark(n)}</span><span>${esc(c)}</span></li>`).join("")}</ol>` : ""}
     <p class="note right">${it.type === "essay" ? "모범답안" : "정답"}: ${esc(answerText(it))}${it.accepted.length ? ` (인정하는 답: ${it.accepted.map(esc).join(", ")})` : ""}</p>
-    <p class="note"><b>해설</b> ${esc(it.explanation)}</p>
+    ${it.explanation ? `<p class="note"><b>해설</b> ${esc(it.explanation)}</p>` : ""}
     ${it.rubric.length ? `<p class="note"><b>채점 기준</b> ${it.rubric.map((r) => `${esc(r.criterion)} (${r.points}점)`).join(", ")}</p>` : ""}
     ${wrong ? `<div class="note"><b>예상 오답</b><ul>${wrong}</ul></div>` : ""}
-    <p class="note small">근거: ${esc(it.source.file)} ${it.source.no}${esc(it.source.unit)}</p></div></div>`;
+    <p class="note small">${it.source.quote ? "근거: " : ""}${esc(it.source.file)} ${it.source.no}${esc(it.source.unit)}</p></div></div>`;
+}
+// 채점할 때 바로 보는 정답표. 긴 답과 서술형은 아래 문항에서 본다.
+function quickKey(items) {
+  const short = (it) => it.type === "choice" ? mark(it.answer) : it.type === "essay" ? "서술형" : esc(it.answer);
+  const rows = Array.from({ length: Math.ceil(items.length / 5) }, (_, r) => items.slice(r * 5, r * 5 + 5));
+  return `<table class="key"><caption>빠른 정답</caption>${rows.map((row, r) => `<tr>${Array.from({ length: 5 }, (_, c) => row[c] ? `<th>${r * 5 + c + 1}</th><td>${short(row[c])}</td>` : "<th></th><td></td>").join("")}</tr>`).join("")}</table>`;
 }
 function planPage(p) {
   return `<section><h2>어디서 막히는가</h2><p>${esc(p.diagnosis)}</p></section>
@@ -136,10 +151,11 @@ try {
   const set = await api(`/sets/${parseInt(query.get("set")) || 0}`), plan = set.plans[level];
   if ((view === "plan" || view === "tasks") && !plan) throw new Error("먼저 보강 지도안을 만들어 주세요.");
   const pages = {
-    teacher: () => head(set, `${set.title} 정답과 해설`, "교사용") + set.items.map(teacher).join(""),
+    teacher: () => head(set, `${set.title} 정답과 해설`, "교사용") + quickKey(set.items) + set.items.map(teacher).join(""),
     plan: () => head(set, `보강 지도안 (성취도 ${level})`, "교사용") + planPage(plan),
     tasks: () => head(set, "보강과제", NAME) + taskPage(plan),
   };
+  if (view === "teacher") paper.classList.add("teacher");
   if (pages[view]) paper.innerHTML = pages[view](); else await exam(set);
   document.title = `${set.lesson.title} ${paper.querySelector("h1").textContent}`;
 } catch (e) {

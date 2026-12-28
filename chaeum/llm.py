@@ -1,5 +1,7 @@
 """언어모델 호출. 응답은 항상 JSON 스키마에 맞춰 받는다."""
 import json
+import shutil
+import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
@@ -104,8 +106,34 @@ def chat_json(system: str, user: str, schema: dict, temperature: float = 0.4) ->
     raise LLMError("모델 호출에 실패했습니다.")
 
 
+def wake(wait: float = 25) -> None:
+    """이 컴퓨터의 Ollama 가 꺼져 있으면 켠다. 채움을 꺼도 Ollama 는 그대로 둔다."""
+    if config.PROVIDER != "ollama" or urlsplit(config.OLLAMA_URL).hostname not in ("127.0.0.1", "localhost"):
+        return
+
+    def alive() -> bool:
+        try:
+            return httpx.get(f"{config.OLLAMA_URL}/api/version", timeout=2, trust_env=False).is_success
+        except httpx.HTTPError:
+            return False
+
+    if alive():
+        return
+    exe = shutil.which("ollama")
+    if not exe:
+        raise LLMError("Ollama가 설치되어 있지 않습니다. https://ollama.com 에서 설치한 뒤 다시 시도해 주세요.")
+    subprocess.Popen([exe, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        if alive():
+            return
+        time.sleep(0.5)
+    raise LLMError("Ollama를 켜지 못했습니다. 시작 메뉴에서 Ollama를 직접 실행해 주세요.")
+
+
 def status() -> dict:
-    out = {"provider": config.PROVIDER, "model": model(), "ready": False, "message": "", "models": [],
+    out = {"provider": config.PROVIDER, "model": model(), "ready": False, "message": "", "asleep": False, "models": [],
            "host": "" if config.PROVIDER == "ollama" else urlsplit(config.API_BASE).hostname or ""}
     if config.PROVIDER == "ollama":
         try:
@@ -114,9 +142,9 @@ def status() -> dict:
             names = [m["name"] for m in res.json().get("models", [])]
             out["models"] = [m for m in config.OLLAMA_MODELS if m["id"] in names]
             out["ready"] = out["model"] in names
-            out["message"] = "" if out["ready"] else "모델이 설치되어 있지 않습니다."
+            out["message"] = "" if out["ready"] else f"모델이 없습니다. 명령 창에서 ollama pull {out['model']} 을 실행해 주세요."
         except (httpx.HTTPError, ValueError, KeyError):
-            out["message"] = "Ollama가 실행 중이 아닙니다."
+            out["message"], out["asleep"] = "AI(Ollama)가 꺼져 있습니다.", True
     else:
         out["ready"] = bool(config.API_KEY and config.API_MODEL)
         out["message"] = "" if out["ready"] else ".env 에 API 키와 모델 이름이 필요합니다."

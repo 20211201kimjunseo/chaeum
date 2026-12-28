@@ -5,11 +5,14 @@
 을 거친다. 걸리는 문항은 네 번까지 다시 만들고, 그래도 걸리면 '검토 필요'로 표시해 교사가 판단하게 한다.
 """
 import json
+import logging
 import random
 import re
 
 from . import llm
 from .retrieval import Index, numbers, same_answer, similar
+
+log = logging.getLogger("chaeum")
 
 TYPES = {"choice": "객관식", "ox": "OX", "short": "단답형", "essay": "서술형"}
 LEVELS = ("하", "중", "상")
@@ -207,11 +210,17 @@ def _check_form(kind: str, raw: dict) -> None:
     if kind == "ox" and ("?" in question or not re.search(r"다\.?$", question)):
         raise ValueError("OX 문항이 평서문이 아님")
     if kind == "short":
+        if re.search(r"이것[은을이]\s*(?:무엇|뭐|쓰)", question):
+            raise ValueError("'이것은 무엇인가'로 물어 답이 하나로 정해지지 않음. '~하는 현상을 무엇이라고 하는가'처럼 용어의 뜻을 풀어 묻는다")
         if len(raw["answer"]) > 25:
             raise ValueError("단답형 답이 너무 김")
         bare = _bare(raw["answer"])
         if len(bare) >= 2 and not bare.isdigit() and bare in _bare(question):
             raise ValueError("질문에 답이 드러남")
+    if "\n" not in question and re.search(r"(?:^|\s)(?:이|본|해당) (?:가이드|책|자료|문서|강의|교재|논문|수업)(?:에서|에|은|는|의|이|가)\s", question):
+        raise ValueError("자료가 무엇을 다루는지 묻고 있음. 배우는 내용 자체를 묻는다")
+    if _prints_address(question):
+        raise ValueError("메모리 주소는 실행할 때마다 달라 답을 정할 수 없음. 주소가 아니라 저장된 값을 묻는다")
     if kind == "essay" and sum(x["points"] for x in raw["rubric"]) != 5:
         raise ValueError("배점의 합이 5점이 아님")
 
@@ -221,6 +230,26 @@ def _check_reasons(item: dict) -> None:
         m["reason"] = _tidy_reason(m["reason"])
     if not item["misconceptions"] or not all(len(m["reason"]) >= 6 for m in item["misconceptions"]):
         raise ValueError("예상 오답의 까닭이 비어 있음")
+    for reason in [m["reason"] for m in item["misconceptions"]] + [r for _, r in item.get("beliefs", [])]:
+        if not _past(reason):
+            raise ValueError(f"예상 오답의 까닭에 학생의 틀린 생각이 아니라 설명을 적음: '{reason[:60]}'. '~라고 생각했다'로 끝나야 함")
+
+
+def _past(text: str) -> bool:
+    """'생각했다', '착각하고 있다'처럼 학생이 한 일로 끝나는가. '~이다', '~된다'는 사실을 설명하는 말이다."""
+    end = re.search(r"([가-힣])다[.!]?$", text.strip())
+    return bool(end) and (ord(end[1]) - 0xAC00) % 28 == 20  # 받침 ㅆ
+
+
+def _prints_address(question: str) -> bool:
+    """실행할 때마다 달라지는 메모리 주소를 출력하게 하는 코드인가."""
+    if re.search(r"%p\b", question):
+        return True
+    declared = re.findall(r"\b(?:int|char|float|double|void|long|short)\b([^;(){]*);", question)
+    pointers = {name for d in declared for name in re.findall(r"\*\s*([A-Za-z_]\w*)", re.sub(r"=[^,;]*", "", d))}
+    shown = re.findall(r'printf\s*\(\s*"[^"]*%[ul]?[ux][^"]*"\s*,([^;]*)\)\s*;', question)
+    return any(re.fullmatch(r"&\s*\w+(?:\[\w+\])?|[A-Za-z_]\w*", a.strip()) and (a.strip()[0] == "&" or a.strip() in pointers)
+               for args in shown for a in args.split(","))
 
 
 def _bare(text: str) -> str:
@@ -237,6 +266,11 @@ def _repeated(options: list[str]) -> str:
             if len(word) >= 2 and sum(e[:2] == word[:2] for e in ends) >= 4:
                 return word
     return ""
+
+
+def _too_plain(item: dict, difficulty: str) -> bool:
+    """난이도 '상'인데 상황 없이 한마디로 묻는 문항. 용어를 떠올리기만 해도 풀린다."""
+    return difficulty == "상" and item.get("form", "basic") == "basic" and len(_bare(item["question"])) < 40
 
 
 def _same_option(text: str) -> tuple:
@@ -304,6 +338,12 @@ def build_form(form: str, raw: dict, rng: random.Random) -> dict:
         raise ValueError("문장 수가 맞지 않음")
     if len({_bare(x["text"]) for x in lines}) != len(lines) or not all(re.search(r"다\.?$", x["text"]) for x in lines):
         raise ValueError("문장이 겹치거나 평서문이 아님")
+    absolute = re.compile(r"항상|언제나|전혀|절대|무조건|오직|반드시|모든 경우")
+    if any(absolute.search(x["text"]) for x in lines if not x["right"]) and not any(absolute.search(x["text"]) for x in lines if x["right"]):
+        raise ValueError("틀린 문장에만 '항상', '전혀' 같은 말이 있어 내용을 몰라도 답이 보임")
+    negative = [bool(re.search(r"(?:않|없|아니|못\s?한)[가-힣]*다\.?$", x["text"])) for x in lines]
+    if form == "not" and sum(negative) == 1 and not lines[negative.index(True)]["right"]:
+        raise ValueError("틀린 문장만 '없다', '않는다'로 끝나 내용을 몰라도 눈에 띔. 낱말이나 관계를 바꾸어 틀리게 만들어야 함")
     if re.search(r"(?:^|[\s(])[ㄱ-ㄷ①-⑤](?:[^가-힣]|[은는이가을를])|\d번", raw["explanation"]):
         raise ValueError("해설이 문장을 번호로 가리킴")
     rng.shuffle(lines)
@@ -361,8 +401,10 @@ def _solve(kind: str, item: dict, source: str) -> str:
     else:
         body, ask = item["question"], "자료에 비추어 낱말이나 짧은 구로 답한다."
         schema = _obj(reason=REASON, answer=STR)
-    how = ("reason 에 계산이나 코드 실행을 한 단계씩 끝까지 쓴 다음 답한다." if _has_examples(source) and numbers(item["question"])
+    how = ("reason 에 계산이나 코드 실행을 한 단계씩 끝까지 쓴 다음 답한다." if (not source or _has_examples(source)) and numbers(item["question"])
            else "reason 에 판단 근거를 먼저 한 문장으로 쓴다.")
+    if not source:
+        ask = "문항에 적힌 값과 배운 개념만 쓴다. 필요한 값이 문항에 없으면 지어내지 않는다. " + ask.replace("자료에 비추어 ", "")
     got = llm.chat_json(SYSTEM, f"{source}\n\n[문항]\n{body}\n\n{ask} {how}",
                         schema, temperature=0)
     if kind == "choice":
@@ -378,6 +420,73 @@ def _solve(kind: str, item: dict, source: str) -> str:
     if any(same_answer(mine, a) for a in answers):
         return ""
     return f"정답을 가리고 다시 풀었더니 '{mine[:40]}'(으)로 나왔습니다. 인정할 답인지 확인해 주세요."
+
+
+def _enough(item: dict) -> str:
+    """자료를 가리고 문항만 보여 준다. 자료의 그림이나 표에만 있는 값을 써야 풀리는 문항을 잡는다."""
+    if not (numbers(item["question"]) or "\n" in item["question"]):
+        return ""
+    body = "\n".join([item["question"], *(f"{i}. {c}" for i, c in enumerate(item["choices"], 1))])
+    answer = item["choices"][item["answer"]] if item["choices"] else item["answer"]
+    got = llm.chat_json(SYSTEM, f"[문항]\n{body}\n[정답] {answer}\n\n"
+                        "학생은 이 단원의 개념, 공식, 문법은 배웠지만 수업자료를 보지 못한 채 이 문항만 받는다. "
+                        "check 에 정답을 얻는 데 필요한 값, 표, 그림, 코드, 조건을 하나씩 들고 문항에 적혀 있는지 맞추어 본다. "
+                        "배운 개념과 문항에 적힌 정보로 정답을 정할 수 있으면 '풀 수 있음', 문항에 없는 값이나 자료가 있어야 하면 '정보가 빠짐'을 고른다.",
+                        _obj(check=REASON, verdict={"type": "string", "enum": ["풀 수 있음", "정보가 빠짐"]}), temperature=0)
+    # 다 적혀 있는데도 빠졌다고 할 때가 있어, 문항만 보고 정말 정답이 나오는지 풀어 본다.
+    if got["verdict"] == "풀 수 있음" or not _solve(item.get("type") or ("choice" if item["choices"] else "ox" if answer in ("O", "X") else "short"), item, ""):
+        return ""
+    why = re.sub(r"^정보가 빠짐\s*\((.*)\)$", r"\1", _tidy(got["check"]), flags=re.S)
+    return f"문항에 적힌 내용만으로는 풀 수 없습니다: {why[:200]}"
+
+
+def _said(item: dict) -> str:
+    """질문과 정답을 이은 글. 같은 내용을 물었는지 견줄 때 쓴다."""
+    return f"{item['question']} {item['choices'][item['answer']] if item['choices'] else item['answer']}"
+
+
+def _claims(item: dict) -> str:
+    """견줄 문장. 맞다고 한 문장만 쓴다. '틀리다'를 덧붙이면 모델이 부정을 자주 놓친다."""
+    if item.get("form") == "combo":
+        chosen = set(re.findall(r"[ㄱ-ㅎ]", item["choices"][item["answer"]]))
+        lines = re.findall(r"(?m)^([ㄱ-ㅎ])[.)]\s*(.+)$", item["question"])
+        return "\n".join(f"- {text}" for mark, text in lines if mark in chosen)
+    if item["type"] == "ox":
+        return f"- {item['question']}"
+    return f"- 질문: {item['question']}\n- 답: {item['choices'][item['answer']] if item['choices'] else item['answer']}"
+
+
+def _elsewhere(item: dict, lesson: dict) -> str:
+    """자료를 주지 않고 아는 대로 풀게 한다. 자료를 따른 정답과 다른 보기가 맞다고 나오면 알린다."""
+    body = "\n".join(f"{i}. {c}" for i, c in enumerate(item["choices"], 1))
+    got = llm.chat_json(SYSTEM, f"[수업] {lesson['grade']} {lesson['subject']} · {lesson['title']}\n[문항] {item['question']}\n{body}\n\n"
+                        "수업자료 없이 교과서와 전문 서적의 내용으로 푼다. reason 에 실제 사실을 적고 보기를 하나씩 맞추어 본 다음 가장 정확한 보기의 번호를 number 에 쓴다. "
+                        "sure 에는 다른 보기가 답일 수 없을 만큼 분명히 아는 사실이면 '확실함', 아니면 '잘 모름'을 고른다.",
+                        _obj(reason={"type": "string", "minLength": 60}, number={"type": "integer", "minimum": 1, "maximum": len(item["choices"])},
+                             sure={"type": "string", "enum": ["확실함", "잘 모름"]}), temperature=0)
+    if got["number"] == item["answer"] + 1 or got["sure"] != "확실함":
+        return ""
+    return f"수업자료 없이 풀면 {got['number']}번이 답으로 나옵니다. 자료의 내용이 일반적으로 알려진 사실과 다르거나 답이 둘일 수 있습니다. {_tidy(got['reason'])[:200]}"
+
+
+def _doubt(item: dict, lesson: dict) -> str:
+    """자료를 그대로 따른 정답이 널리 인정되는 사실과 반대인지 본다. 자료가 틀렸을 때 교사에게 알린다."""
+    if item["type"] == "essay":  # 모범답안은 길고 한 부분만 달라도 반대로 읽혀 교사의 채점에 맡긴다.
+        return ""
+    if item["type"] == "choice" and item.get("form") != "combo":
+        return _elsewhere(item, lesson)
+    head, claims = f"[수업] {lesson['grade']} {lesson['subject']} · {lesson['title']}\n", _claims(item)
+    known = llm.chat_json(SYSTEM, f"{head}[문항] {item['question']}\n\n이 문항이 다루는 내용에 대해 교과서나 전문 서적이 일반적으로 말하는 바를 두세 문장으로 쓴다. "
+                          "문항에 적힌 말을 그대로 믿지 말고 실제로 그런지 따져 쓴다.",
+                          _obj(known={"type": "string", "minLength": 40}), temperature=0)["known"].strip()
+    if re.search(r"드릴 수 없|알 수 없습니다|입력되지 않|제시해 ?주", known):
+        return ""
+    verdict = {"type": "string", "enum": ["같음", "무관함", "반대"]}
+    got = llm.chat_json(SYSTEM, f"{head}[가]\n{claims}\n\n[나]\n{known}\n\n[가]와 [나]를 견준다. compare 에 [가]가 주장하는 바와 [나]가 주장하는 바를 하나씩 맞추어 쓴 다음 고른다. "
+                        "뜻이 같으면 '같음', 자세한 정도나 말투만 달라도 '같음', 서로 다른 것을 말하면 '무관함', [가]가 맞으면 [나]가 틀릴 수밖에 없을 때만 '반대'이다.",
+                        _obj(compare={"type": "string", "minLength": 40}, verdict=verdict), temperature=0)
+    bad = "같음" if item["type"] == "ox" and item["answer"] == "X" else "반대"  # 틀린 문장이라 했는데 알려진 사실과 같으면 이상하다.
+    return f"수업자료의 내용이 일반적으로 알려진 사실과 다를 수 있습니다. {_tidy(known)[:200]}" if got["verdict"] == bad else ""
 
 
 def _logic(item: dict, source: str) -> str:
@@ -462,12 +571,15 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
     """previous 는 같은 평가지의 문항들. 이미 쓴 근거 문장을 피하는 데 쓴다."""
     rng = rng or random.Random()
     kind = slot["type"]
-    used = {it["source"]["quote"] for it in previous}
+    used = {q for it in previous for q in (it["source"]["quote"], it["source"].get("seed", "")) if q}
     truth = "참인" if rng.random() < 0.5 else "거짓인"
     best, last_error = None, ""
-    asked = [_gist(it) for it in previous]  # 이미 낸 문항. 이번에 버린 중복 문항도 더한다.
+    asked = [_gist(it) for it in previous]  # 이미 낸 문항
+    told = [f"{it['question'][:150]} → {str(it['choices'][it['answer']] if it['choices'] else it['answer'])[:50]}" for it in previous]
     for attempt in range(4):
-        key = index.pick(slot["objective"], used)
+        if last_error:
+            log.info("%s %s 다시 만듦(%d): %s", kind, slot["difficulty"], attempt, last_error)
+        key = index.pick(slot["objective"], used, lesson.get("objectives") or [])
         used.add(key["text"])
         chunks = index.around(key["chunk"])
         source = _source_text(index, chunks)
@@ -493,10 +605,10 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
                 "- 배운 내용을 모르면 틀릴 수 있는 문항으로 만든다. 상식이나 말뜻만으로 풀리게 하지 않는다. "
                 "외국어 수업이면 그 언어의 문장을 문항에 반드시 넣되, 주어까지 갖춘 온전한 문장을 따옴표로 묶어 쓰고 우리말 문장 속에 낱말을 섞지 않는다.\n"
                 "- 수업 계획, 학습 목표, 책의 구성, 강의 순서를 묻지 않는다. 배우는 내용 자체를 묻는다.\n"
-                "- 자료에 그림이나 표를 보라는 말이 있어도 학생에게는 보이지 않는다. 글만으로 풀 수 있게 쓴다.\n\n"
+                "- 자료에 그림이나 표를 보라는 말이 있어도 학생에게는 보이지 않는다. 글만으로 풀 수 있게 쓴다. 가격표나 측정값, 계산 규칙, 변수의 처음 값처럼 풀이에 쓰는 것은 question 안에 모두 적는다.\n\n"
                 f"[다른 단원의 예. 형식만 따르고 내용은 쓰지 않는다]\n{json.dumps(EXAMPLES[kind] if form == 'basic' else FORM_EXAMPLE, ensure_ascii=False)}")
         if asked:
-            user += "\n\n[이미 낸 문항. 같은 내용이나 같은 수를 다시 쓰지 않는다]\n" + "\n".join(f"- {q[:150]}" for q in asked[-10:])
+            user += "\n\n[이미 낸 문항과 정답. 같은 지식을 다시 묻거나 같은 수를 쓰지 않는다]\n" + "\n".join(f"- {q}" for q in told[-10:])
         if last_error:
             user += f"\n\n방금 만든 문항은 이 까닭으로 버렸다. 되풀이하지 않는다: {last_error}"
         schema = SCHEMAS[kind] if form == "basic" else _form_schema(right, wrong)
@@ -517,14 +629,19 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
         if again and attempt < 2:  # 틀린 것은 아니므로 두 번만 고쳐 보게 한다.
             last_error = f"보기마다 '{again}'이(가) 되풀이된다. 겹치는 말은 질문으로 옮기고 보기에는 다른 부분만 짧게 쓴다."
             continue
+        if attempt < 2 and not worked and _too_plain(item, slot["difficulty"]):
+            last_error = "난이도 '상'인데 용어나 사실만 묻는다. 구체적인 상황(사례, 실험, 자료, 코드)을 한두 문장으로 먼저 적고, 그 상황에 원리를 적용해야 풀리게 한다."
+            continue
         notes = []
-        if any(similar(_gist(item), q) >= 0.8 for q in asked):
-            last_error = "앞의 문항과 내용이 비슷합니다."
+        if any(similar(_gist(item), q) >= 0.8 for q in asked) or any(index.alike(_said(item), _said(it)) >= 0.42 for it in previous
+                                                                    if it.get("id") is None or it.get("id") != slot.get("replaces")):
+            last_error = "앞의 문항과 내용이 비슷합니다."  # 0.42 는 만들어 둔 평가지의 겹치는 문항으로 정했다.
             if attempt < 3:
                 continue  # 어차피 버릴 문항이므로 다시 풀기와 확인을 하지 않는다.
             notes.append(last_error)
         for check in (lambda: _judge(item, source) if form != "basic" else _solve(kind, item, source) if kind != "essay" else "",
                       lambda: _logic({**item, "type": kind}, source) if form == "basic" else "",
+                      lambda: _enough(item) if form == "basic" and kind != "essay" else "",
                       lambda: _untaught(item, lesson),
                       lambda: _review(item, source),
                       lambda: _beliefs({**item, "type": kind}, source)):
@@ -535,16 +652,23 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
                     break  # 다시 만들 문항이므로 남은 확인은 건너뛴다.
         for extra in ("lines", "beliefs"):
             item.pop(extra, None)
-        page = index.pages[key["page_id"]]
+        said = item["choices"][item["answer"]] if item["choices"] else item["answer"]
+        found = index.support(key, chunks, f"{item['question']} {said} {item['explanation']}")
+        page = index.pages[found["page_id"]]
         item.update(type=kind, difficulty=slot["difficulty"], objective=slot["objective"], notes=notes,
                     source={"page_id": page["id"], "file": page["file"], "no": page["no"],
-                            "unit": page["unit"], "quote": key["text"]})
+                            "unit": page["unit"], "quote": found["text"], "seed": key["text"]})
         if best is None or len(notes) <= len(best["notes"]):
             best = item
         if not notes:
             break
         last_error = notes[0]
+        if last_error.startswith("문항에 적힌 내용만으로는"):
+            last_error += " → 빠진 값과 규칙을 자료에서 찾아 question 앞부분에 모두 적는다."
     if best:
+        doubt = _doubt(best, lesson)  # 자료가 그런 것이라 다시 만들지 않고 알리기만 한다.
+        if doubt:
+            best["notes"].append(doubt)
         return best
     raise llm.LLMError(f"문항을 만들지 못했습니다. {last_error}".strip())
 
@@ -557,8 +681,9 @@ def _sample(pages: list[dict], limit: int = 5200) -> str:
 
 
 def analyze(lesson: dict, pages: list[dict]) -> dict:
-    schema = _obj(concepts=_arr(_obj(name=STR, description=STR), 4, 8), objectives=_arr(STR, 3, 5))
+    schema = _obj(title=STR, concepts=_arr(_obj(name=STR, description=STR), 4, 8), objectives=_arr(STR, 3, 5))
     user = (f"{_sample(pages)}\n\n[수업] {lesson['grade']} {lesson['subject']} · {lesson['title']}\n\n"
+            "title 에는 이 수업에서 배우는 주제를 25자 안쪽의 짧은 명사구로 쓴다. 파일 이름, 주차, 과목 이름, '강의', '수업' 같은 말은 넣지 않는다. "
             "concepts 에는 이 자료의 핵심 개념과 한 문장 설명을 쓴다. name 은 자료에 나온 용어를 그대로 쓴다. "
             "objectives 에는 학생이 수업 뒤 할 수 있어야 하는 일을 '~을 설명할 수 있다', '~을 비교할 수 있다'처럼 "
             "평가할 수 있는 문장으로 쓴다. 서로 다른 내용을 다룬다.")
@@ -576,7 +701,8 @@ def analyze(lesson: dict, pages: list[dict]) -> dict:
         concepts.append({"name": name, "description": concept["description"].strip(), "page_id": page_id})
     objectives = [re.sub(r"^\s*학생(들)?(은|이)\s+|[.\s]+$", "", o) for o in out["objectives"]]
     objectives = list(dict.fromkeys(o for o in objectives if o))
-    return {"concepts": concepts, "objectives": objectives}
+    title = re.sub(r"\s+", " ", str(out.get("title", ""))).strip(" .\"'")
+    return {"title": title if 2 <= len(title) <= 40 else "", "concepts": concepts, "objectives": objectives}
 
 
 def wrong_rates(result: dict) -> dict[int, float]:
@@ -624,6 +750,15 @@ def _task_gap(task: dict) -> str:
     return ""
 
 
+BLANK = re.compile(r"\(\s{2,}\)")
+JOSA = {"라고": "(이)라고", "이라고": "(이)라고", "를": "을(를)", "을": "을(를)", "는": "은(는)", "은": "은(는)", "가": "이(가)", "이": "이(가)", "로": "(으)로", "으로": "(으)로", "와": "와(과)", "과": "와(과)"}
+
+
+def _hide_ending(question: str) -> str:
+    """빈칸 뒤의 '를'이나 '이라고'는 답에 받침이 있는지 알려 주므로 둘 다 적는다."""
+    return re.sub(r"(\(\s{2,}\))\s*(" + "|".join(sorted(JOSA, key=len, reverse=True)) + r")(?=[\s.,?]|$|하|부)", lambda m: m[1] + JOSA[m[2]], question)
+
+
 def _check_tasks(tasks: list[dict], source: str) -> list[str]:
     """과제마다 문제점을 돌려준다. 빈 글이면 괜찮다. 정답을 가린 채 풀게 한 뒤 정답표와 견준다."""
     gaps = [_task_gap(t) for t in tasks]
@@ -655,8 +790,11 @@ def _sound_tasks(tasks: list[dict], source: str, context: str) -> list[dict]:
     """그대로 풀 수 없는 과제만 다시 만든다. 세 번 고쳐도 걸리면 까닭을 붙여 교사에게 알린다."""
     for attempt in range(4):
         for task in tasks:
-            task["question"] = re.sub(r"^\s*\d+[.)]\s+", "", task["question"])
+            task["question"] = _hide_ending(re.sub(r"^\s*\d+[.)]\s+", "", task["question"]))
         gaps = _check_tasks(tasks, source)
+        blanks = [i for i, t in enumerate(tasks) if BLANK.search(t["question"])]
+        for i in blanks[1:] if attempt < 2 else []:  # 용어 빈칸만 셋이면 이해했는지 알 수 없다.
+            gaps[i] = gaps[i] or "빈칸 채우기가 이미 있음. 직접 계산하거나, 사례를 보고 판단하거나, 까닭을 한 문장으로 쓰는 문제여야 함"
         bad = [i for i, gap in enumerate(gaps) if gap]
         if not bad or attempt == 3:
             break
@@ -668,6 +806,52 @@ def _sound_tasks(tasks: list[dict], source: str, context: str) -> list[dict]:
         for i, task in zip(bad, fresh):
             tasks[i] = task
     return [{**t, "note": gap} for t, gap in zip(tasks, gaps)]
+
+
+def _sound_numbers(plan: dict, source: str) -> None:
+    """예시의 값이 뜻하는 바와 설명이 맞는지 본다. '상관계수가 1인데 곡선'처럼 있을 수 없는 예시를 다시 쓴다."""
+    spots = [(f, "explanation") for f in plan["focus"]] + [(s, "teacher_talk") for s in plan["steps"]]
+    for box, key in spots:
+        if not numbers(box[key]):
+            continue
+        got = llm.chat_json(SYSTEM, f"[교사의 말]\n{box[key]}\n\n글에 나온 수나 값이 무엇을 뜻하는지 meaning 에 정의대로 쓴다. "
+                            "0, 1, 100%처럼 끝에 있는 값이면 그 값일 때 반드시 어떤 모습이어야 하는지도 쓴다. "
+                            "그 다음 check 에 글이 말한 결과를 meaning 과 하나씩 맞추어 보고, 그 값에서 그런 결과가 나올 수 있으면 '가능함', 뜻이나 계산에 어긋나면 '불가능함'을 고른다.",
+                            _obj(meaning={"type": "string", "minLength": 40}, check={"type": "string", "minLength": 40},
+                                 verdict={"type": "string", "enum": ["가능함", "불가능함"]}), temperature=0)
+        if got["verdict"] == "가능함":
+            continue
+        fresh = _tidy(llm.chat_json(SYSTEM, f"{source}\n\n[교사의 말]\n{box[key]}\n[잘못된 점]\n{got['meaning']} {got['check']}\n\n"
+                                    "교사의 말을 text 에 다시 쓴다. 전하려는 개념과 말투, 길이는 그대로 두고 예시만 바꾼다. "
+                                    "값을 새로 지어내지 않는다. 자료에 나온 사례와 값을 쓰거나, 마땅한 값이 없으면 수 없이 설명한다.",
+                                    _obj(text=STR), temperature=0)["text"])
+        if len(fresh) >= len(box[key]) * 0.5:
+            log.info("지도안 예시 고침\n  전: %s\n  후: %s", box[key], fresh)
+            box[key] = fresh
+
+
+def _proofread(plan: dict, source: str) -> None:
+    """설명과 교사의 말에 든 사실, 계산, 예시의 앞뒤를 살펴 틀린 글만 바로잡는다."""
+    spots = [(f, "explanation") for f in plan["focus"]] + [(s, "teacher_talk") for s in plan["steps"]]
+    listed = "\n\n".join(f"[{i}] {box[key]}" for i, (box, key) in enumerate(spots, 1))
+    got = llm.chat_json(SYSTEM, f"{source}\n\n[교사가 학생에게 할 말]\n{listed}\n\n"
+                        "글마다 하나씩 검토한다. check 에 자료와 어긋나는 사실이 있는지, 예시의 수와 계산이 맞는지, 예시 속 인물과 상황이 앞뒤로 이어지는지 따져 쓴다. "
+                        "틀렸거나 앞뒤가 안 맞으면 '고쳐야 함'을 고르고 fixed 에 글 전체를 바르게 고쳐 쓴다. 말투와 길이는 그대로 둔다. "
+                        "괜찮으면 '문제없음'을 고르고 fixed 는 비운다. 표현이 마음에 들지 않는다는 까닭으로는 고치지 않는다.",
+                        _obj(results=_arr(_obj(check=REASON, verdict={"type": "string", "enum": ["문제없음", "고쳐야 함"]}, fixed=STR), len(spots), len(spots))),
+                        temperature=0)["results"]
+    for (box, key), g in zip(spots, got):
+        fixed = re.sub(r"^\[\d+\]\s*", "", _tidy(g.get("fixed", "")))
+        if g["verdict"] == "고쳐야 함" and len(fixed) >= len(box[key]) * 0.5:
+            log.info("지도안 고침: %s\n  전: %s\n  후: %s", g.get("check", ""), box[key], fixed)
+            old, new = (re.findall(r"\d[\d,.]*\d|\d", t) for t in (box[key], fixed))
+            gone, came = set(old) - set(new), set(new) - set(old)
+            box[key] = fixed
+            if len(gone) == len(came) == 1:  # 바로잡은 값을 다른 단계에서도 썼으면 함께 바꾼다.
+                a, b = gone.pop(), came.pop()
+                if len(a) >= 3:
+                    for other, k in spots:
+                        other[k] = re.sub(rf"(?<![\d,.]){re.escape(a)}(?![\d]|[,.]\d)", b, other[k])
 
 
 def make_plan(index: Index, lesson: dict, items: list[dict], level: str, result: dict) -> dict:
@@ -692,8 +876,8 @@ def make_plan(index: Index, lesson: dict, items: list[dict], level: str, result:
                f"[대상] 성취도 '{level}' 학생. {LEVEL_GUIDE[level]}")
     user = (f"{context}\n\n이 학생들을 위한 20~30분 보강지도안을 쓴다. diagnosis 에는 이 학생들이 어디서 막히는지 두 문장으로 쓴다. "
             "focus 에는 다시 다룰 개념과 학생에게 들려줄 설명을 해요체로 쓴다. "
-            "steps 에는 교실에서 책과 공책만으로 바로 할 수 있는 활동을 수업 순서대로 쓰고, teacher_talk 에는 교사가 실제로 할 말을 쓴다. title 에 시간을 쓰지 않는다. "
-            "tasks 에는 학생이 혼자 종이에 답을 쓸 수 있는 보강과제 3개를 쉬운 것부터 쓰고 힌트와 정답을 붙인다. 정답은 자료로 확인할 수 있어야 한다. "
+            "steps 에는 교실에서 책과 공책만으로 바로 할 수 있는 활동을 수업 순서대로 쓰고, teacher_talk 에는 교사가 실제로 할 말을 쓴다. 예시를 들 때는 한 가지 상황을 끝까지 쓰고 수를 직접 계산해 맞춘다. 상관계수나 평균 같은 지표의 값은 지어내지 말고 자료에 나온 사례로 말한다. title 에 시간을 쓰지 않는다. "
+            "tasks 에는 학생이 혼자 종이에 답을 쓸 수 있는 보강과제 3개를 쉬운 것부터 쓰고 힌트와 정답을 붙인다. 셋은 서로 다른 활동이다. 빈칸 채우기는 하나만 쓰고, 나머지는 직접 계산하기, 사례를 보고 판단하기, 까닭을 한 문장으로 쓰기 가운데서 고른다. 정답은 자료로 확인할 수 있어야 한다. "
             f"{TASK_GUIDE}"
             "형성평가 문항을 그대로 다시 내지 않는다.")
     plan = _tidy(llm.chat_json(SYSTEM, user, schema, temperature=0.4))
@@ -701,6 +885,8 @@ def make_plan(index: Index, lesson: dict, items: list[dict], level: str, result:
         raise llm.LLMError("지도안이 완성되지 않았습니다. 다시 시도해 주세요.")
     for step in plan["steps"]:
         step["title"] = re.sub(r"^\s*(?:\d+\s*단계|\d+[.)])\s*[:.]?\s*", "", step["title"]) or step["title"]
+    _sound_numbers(plan, source)
+    _proofread(plan, source)
     plan["tasks"] = _sound_tasks(plan["tasks"], source, context)
     plan["used_result"] = bool(rates)
     return plan

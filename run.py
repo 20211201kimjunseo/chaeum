@@ -11,6 +11,8 @@ import webbrowser
 import httpx
 import uvicorn
 
+from chaeum import llm
+
 
 def running(url: str) -> bool:
     """이 주소에서 이미 채움이 돌고 있는가."""
@@ -35,6 +37,13 @@ def open_when_ready(url: str) -> None:
         time.sleep(0.5)
 
 
+def wake_ai() -> None:
+    try:
+        llm.wake()
+    except llm.LLMError as exc:
+        print(exc)
+
+
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if a != "--open"]
     port = int(args[0]) if args else 8020
@@ -49,4 +58,5 @@ if __name__ == "__main__":
     print(f"채움 주소: {url}\n이 창을 닫으면 채움이 꺼집니다.")
     if want_open:
         threading.Thread(target=open_when_ready, args=(url,), daemon=True).start()
+    threading.Thread(target=wake_ai, daemon=True).start()
     uvicorn.run("chaeum.main:app", host="127.0.0.1", port=port, log_level="warning")

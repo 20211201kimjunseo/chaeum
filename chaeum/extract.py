@@ -16,6 +16,10 @@ class ExtractError(Exception):
     """사용자에게 그대로 보여줄 수 있는 추출 오류."""
 
 
+PAGE_NO = re.compile(r"\d{1,6}$")
+SEAM = "\x1e"
+# 홀로 쓰이지 않아 줄 맨 앞에 오면 앞 낱말에 붙는 말
+PARTICLES = set("를 을 의 가 과 와 는 은 로 에 도 지 고 에서 으로 에게 까지 부터 보다 보다는".split())
 CODE = re.compile(r"[=(){}\[\];]|:\s*$|^\s*(?:return|print|else|try|import|for|if|while|def|class)\b")
 
 
@@ -48,10 +52,11 @@ def _key(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
-def unwrap(text: str, filled: frozenset = frozenset()) -> str:
+def unwrap(text: str, filled: frozenset = frozenset(), seam: str = " ") -> str:
     """PDF 는 화면 줄마다 끊겨 나온다. 폭을 채우고 끊긴 줄을 이어 문장을 되살린다.
 
     filled 는 쪽의 오른쪽 끝까지 찬 줄. 글자 수로는 꽉 찼는지 알기 어려운 줄을 가려낸다.
+    seam 은 띄어 쓸 자리인지 낱말이 잘린 자리인지 모르는 이음매에 넣을 글자.
     """
     lines = text.split("\n")
     widths = sorted(len(x.strip()) for x in lines if x.strip())
@@ -72,12 +77,35 @@ def unwrap(text: str, filled: frozenset = frozenset()) -> str:
         # 낱말 중간에서 끊겼으면 띄지 않고 잇는다. '있었 / 다. 광종은'의 '다.'는 항목 번호가 아니다.
         split = spaced and not prev.endswith(" ") and (not filled or _key(prev) in filled)
         broken = split and filled and re.match(r"[가-하]\.\s", body)
-        if wide and (broken or not NEW_ITEM.match(body)) and not ended and not _is_code(prev):
-            out[-1] = out[-1].rstrip() + ("" if split else " ") + body
+        if wide and (broken or not NEW_ITEM.match(body)) and not PAGE_NO.match(body) and not ended and not _is_code(prev):
+            out[-1] = out[-1].rstrip() + ("" if split else " " if spaced else seam) + body
         else:
             out += ["", line] if gap and out else [line]
         prev, gap = line, False
     return "\n".join(out)
+
+
+def _mend(pages: list[str]) -> list[str]:
+    """이음매(SEAM)마다 띄어 쓸지 정한다. 붙인 낱말이 자료의 다른 곳에 있으면 줄 끝에서 잘린 낱말이다."""
+    known = set()
+    for text in pages:
+        known.update(w for w in re.findall(rf"(?<![가-힣{SEAM}])[가-힣]{{2,}}(?![가-힣{SEAM}])", text))
+    starts = {w[:n] for w in known for n in range(2, len(w) + 1)}
+
+    def join(m) -> str:
+        word = m[1] + m[2]
+        stem = next((word[:-len(p)] for p in sorted(PARTICLES, key=len, reverse=True) if m[2].endswith(p) and m[2] != p), word)
+        return m[1] + ("" if m[2] in PARTICLES or word in starts or len(stem) >= 2 and stem in starts else " ") + m[2]
+
+    return [re.sub(SEAM, " ", re.sub(rf"([가-힣]+){SEAM}([가-힣]+)", join, text)) for text in pages]
+
+
+def _drop_page_numbers(pages: list[str]) -> list[str]:
+    """쪽마다 맨 아래에 찍힌 쪽 번호를 뺀다. 두면 마지막 문장에 붙거나 문항에 숫자로 섞인다."""
+    found = [re.search(r"(?:^|\n)\s*\d{1,6}\s*$", t) for t in pages]
+    if len(pages) < 3 or sum(map(bool, found)) < len(pages) * 0.6:
+        return pages
+    return [t[:m.start()] if m else t for t, m in zip(pages, found)]
 
 
 CONTROL = re.compile(r"[\x01-\x08\u00a0]")
@@ -137,7 +165,7 @@ def _pdf_page(page) -> str:
             trailing.add(_key(plain))
     # 정렬해 뽑은 글에는 줄 끝 공백이 없다. 단어가 끝난 줄인지 알 수 있게 되돌린다.
     lines = [x.rstrip() + " " if _key(x) in trailing else x for x in text.split("\n")]
-    return unwrap(BULLET.sub(r"\1• ", "\n".join(lines)), frozenset(filled))
+    return unwrap(BULLET.sub(r"\1• ", "\n".join(lines)), frozenset(filled), SEAM)
 
 
 def _math(node) -> str:
@@ -195,7 +223,7 @@ def _pdf(data: bytes) -> list[str]:
     with pymupdf.open(stream=data, filetype="pdf") as doc:
         if doc.needs_pass:
             raise ExtractError("암호가 걸린 PDF입니다. 암호를 푼 뒤 다시 올려 주세요.")
-        return [_pdf_page(page) for page in doc]
+        return _drop_page_numbers(_mend([_pdf_page(page) for page in doc]))
 
 
 def _pptx_shapes(shapes):
