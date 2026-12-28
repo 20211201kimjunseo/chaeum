@@ -24,4 +24,8 @@ API_BASE = os.getenv("CHAEUM_API_BASE", "https://openrouter.ai/api/v1").rstrip("
 API_KEY = os.getenv("CHAEUM_API_KEY", "").strip()
 API_MODEL = os.getenv("CHAEUM_API_MODEL", "").strip()
 
+# 컴퓨터 시험. 학생이 같은 네트워크에서 들어오므로 모든 주소에서 받는다. 교사 화면은 이 컴퓨터에서만 열린다.
+EXAM_HOST = os.getenv("CHAEUM_EXAM_HOST", "0.0.0.0").strip()
+EXAM_PORT = int(os.getenv("CHAEUM_EXAM_PORT", "8030"))
+
 MAX_FILE_MB = 50

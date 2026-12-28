@@ -87,8 +87,9 @@ class Index:
 
     def alike(self, a: str, b: str) -> float:
         """두 문항이 같은 내용을 묻는 정도. 이 자료에서 흔한 말은 적게 치고, 수가 다르면 다른 문항으로 본다."""
-        if numbers(a) != numbers(b):
-            return 0.0
+        return self.near(a, b) if numbers(a) == numbers(b) else 0.0
+
+    def near(self, a: str, b: str) -> float:
         two = self._vec.transform([a, b])
         return float((two[0] @ two[1].T).toarray()[0, 0])
 

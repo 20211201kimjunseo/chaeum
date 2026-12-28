@@ -69,6 +69,9 @@ section li, section .f { margin-bottom: 9px; break-inside: avoid; }
 .choices.n2 { grid-template-columns: repeat(2, 1fr); }
 .blank i { display: inline-block; width: 52mm; border-bottom: 1px solid #111; height: 1.2em; vertical-align: bottom; }
 .blank.ox { text-align: right; }
+.codes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; border-top: 1px dashed #999; border-left: 1px dashed #999; }
+.codes li { padding: 13px 10px 14px; border-right: 1px dashed #999; border-bottom: 1px dashed #999; text-align: center; line-height: 1.45; break-inside: avoid; }
+.codes b { display: block; margin-top: 3px; font-size: 17pt; letter-spacing: .1em; }
 .page { margin-top: 6px; text-align: center; font-size: 9.5pt; line-height: 1.3; }
 @media print { body { background: #fff; } .bar { display: none; } * { print-color-adjust: exact; -webkit-print-color-adjust: exact; } .paper { width: auto; margin: 0; padding: 0; } .sheets { display: block; margin: 0; } .sheet { height: 296.8mm; break-after: page; } .sheet:last-child { break-after: auto; } }
 @media (max-width: 700px) { .paper { padding: 22px 18px; } }
@@ -147,7 +150,19 @@ function planPage(p) {
     <section><h2>보강과제 정답</h2><ol>${p.tasks.map((t, i) => `<li><b>${i + 1}.</b> <span class="keep">${esc(t.question)}</span><p class="right">정답: ${esc(t.answer)}</p></li>`).join("")}</ol></section>`;
 }
 const taskPage = (p) => p.tasks.map((t, i) => `<div class="item"><b>${i + 1}</b><div><p class="q">${esc(t.question)}</p><p class="note">힌트: ${esc(t.hint)}</p><div class="lines"><i></i><i></i><i></i></div></div></div>`).join("");
+// 잘라서 학생마다 나누어 주는 개인 코드
+async function codesPage() {
+  const { room, school, people } = await api(`/rosters/codes?name=${encodeURIComponent(query.get("room") ?? "")}`);
+  paper.innerHTML = `<header><h1>${esc(room)} 개인 코드</h1><div class="meta"><span>${esc(school)}</span><span>${people.length}명</span></div></header>
+    <ul class="codes">${people.map((p) => `<li>${esc(p.name)}<b>${esc(p.code.slice(0, 3))} ${esc(p.code.slice(3))}</b></li>`).join("")}</ul>`;
+  document.title = `${room} 개인 코드`;
+}
 try {
+  if (view === "codes") await codesPage(); else await setPage();
+} catch (e) {
+  paper.textContent = e.message;
+}
+async function setPage() {
   const set = await api(`/sets/${parseInt(query.get("set")) || 0}`), plan = set.plans[level];
   if ((view === "plan" || view === "tasks") && !plan) throw new Error("먼저 보강 지도안을 만들어 주세요.");
   const pages = {
@@ -158,8 +173,6 @@ try {
   if (view === "teacher") paper.classList.add("teacher");
   if (pages[view]) paper.innerHTML = pages[view](); else await exam(set);
   document.title = `${set.lesson.title} ${paper.querySelector("h1").textContent}`;
-} catch (e) {
-  paper.textContent = e.message;
 }
 </script>
 </body>

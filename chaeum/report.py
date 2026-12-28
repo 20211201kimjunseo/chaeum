@@ -8,9 +8,13 @@ from openpyxl.utils import get_column_letter
 from .generate import FORMS, TYPES, wrong_rates
 
 
+def _shown(mark):
+    return "" if mark is None else "O" if mark == 1 else "X" if mark == 0 else round(mark, 2)
+
+
 def score(marks: dict, items: list[dict]) -> int | None:
     """채점한 문항만 센 점수. 화면(common.js)의 계산과 같다."""
-    got = [marks[str(it["id"])] for it in items if marks.get(str(it["id"])) in (0, 1)]
+    got = [marks[str(it["id"])] for it in items if marks.get(str(it["id"])) is not None]
     return int(sum(got) / len(got) * 100 + 0.5) if got else None
 
 
@@ -40,7 +44,7 @@ def workbook(qset: dict) -> bytes:
     rows = [["학생", *(f"{i}번" for i in range(1, len(items) + 1)), "점수", "성취도"]]
     for s in students:
         value = score(s["marks"], items)
-        rows.append([s["name"], *({1: "O", 0: "X"}.get(s["marks"].get(str(it["id"])), "") for it in items), value, level(value, cut)])
+        rows.append([s["name"], *(_shown(s["marks"].get(str(it["id"]))) for it in items), value, level(value, cut)])
     rows.append(["정답률", *(rates.get(it["id"], "") for it in items), "", ""])
     _put(sheet, rows, {1: 18})
     for cell in sheet[len(rows)]:

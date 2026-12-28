@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from chaeum import generate, llm, roster  # noqa: E402
+from chaeum import db, exam, generate, llm, roster  # noqa: E402
 from chaeum.extract import SEAM, ExtractError, _drop_page_numbers, _math, _mend, clean, extract, split_text, unwrap  # noqa: E402
 from chaeum.main import app  # noqa: E402
 from chaeum.retrieval import Index, _complete, _sentences, same_answer, similar  # noqa: E402
@@ -44,6 +44,10 @@ def fake_llm(_system, user, schema, temperature=0.4):
         return {"reason": "", "number": 1, "sure": "잘 모름"}
     if "known" in props:
         return {"known": "일반적으로 그렇게 말한다."}
+    if "second" in props:
+        return {"first": "", "second": "", "verdict": "다른 사실"}
+    if "goal" in props:
+        return {"asks": "", "goal": 0}
     if "compare" in props:
         return {"compare": "", "verdict": "같음"}
     if "results" in props and "fixed" in props["results"]["items"]["properties"]:
@@ -503,6 +507,27 @@ def book(*sheets):
     return buf.getvalue()
 
 
+class GoalTest(unittest.TestCase):
+    def test_same_knowledge_in_other_words(self):
+        index = Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": TEXT}])
+        old, new = ({"type": "ox", "question": q, "choices": [], "answer": "O"} for q in ("광합성은 엽록체에서 일어난다.", "엽록체에서 광합성은 일어나지 않는다."))
+        for verdict, found in (("같은 사실", True), ("다른 사실", False)):
+            with patch.object(llm, "chat_json", lambda *a, **k: {"first": "", "second": "", "verdict": verdict}):
+                self.assertEqual(bool(generate._again(index, new, [old])), found)
+        with patch.object(llm, "chat_json", side_effect=AssertionError):
+            self.assertEqual(generate._again(index, new, []), "")
+            words = [{"type": "short", "question": q, "choices": [], "answer": "상관관계"} for q in ("함께 변하는 관계는?", "기온과 매출의 관계는?")]
+            self.assertIn("정답이 같습니다", generate._again(index, words[0], words[1:]))
+
+    def test_item_is_tagged_with_the_goal_it_measures(self):
+        item = {"question": "잎에서 물이 나가는 현상은?", "choices": [], "answer": "증산 작용"}
+        for goal, want in ((2, "증산"), (1, "광합성"), (0, "광합성"), (9, "광합성")):
+            with patch.object(llm, "chat_json", lambda *a, **k: {"asks": "", "goal": goal}):
+                self.assertEqual(generate._goal(item, {"objectives": ["광합성", "증산"]}, "광합성"), want)
+        with patch.object(llm, "chat_json", side_effect=AssertionError):
+            self.assertEqual(generate._goal(item, {"objectives": ["광합성", "증산"]}, "직접 적은 목표"), "직접 적은 목표")
+
+
 class RosterTest(unittest.TestCase):
     WANT = ["1 김민수", "2 이서연", "3 남궁민"]
 
@@ -687,6 +712,197 @@ class QualityTest(unittest.TestCase):
         index = Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": text}])
         first = index.pick("극단값과 중앙값", set())["text"]
         self.assertIn("상자그림", index.pick("극단값과 중앙값", {first})["text"])
+
+
+class ExamTest(unittest.TestCase):
+    ITEMS = [{"type": "choice", "question": "광합성이 일어나는 곳은?", "choices": ["핵", "엽록체"], "answer": 1},
+             {"type": "ox", "question": "광합성에는 빛이 필요하다.", "answer": "O"},
+             {"type": "short", "question": "초록색 색소는?", "answer": "엽록소", "accepted": ["클로로필"]},
+             {"type": "essay", "question": "증산 작용을 설명하시오.", "answer": "물이 수증기로 나간다.", "explanation": "기공에서 나가요.",
+              "rubric": [{"criterion": "기공을 썼다", "points": 5}]}]
+
+    def setUp(self):
+        exam._tries.clear()
+        for p in (patch.object(exam, "serve", lambda: 8030), patch.object(llm, "status", lambda: READY), patch.object(llm, "chat_json", fake_llm)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.t = TestClient(app)
+        self.t.__enter__()
+        self.addCleanup(self.t.__exit__, None, None, None)
+        self.lid = self.t.post("/api/lessons", files={"files": ("a.txt", TEXT.encode())}, data={"objectives": "광합성"}).json()["id"]
+        self.addCleanup(self.t.delete, f"/api/lessons/{self.lid}")
+        with db.connect() as con:
+            self.sid = con.execute("INSERT INTO qset(lesson_id, title, status, created) VALUES(?,'쪽지시험','done',?)", (self.lid, db.now())).lastrowid
+        self.url = f"/api/sets/{self.sid}"
+        for room, names in (("3반", ["20241 김하늘", "20242 이바다", "20243 박구름"]), ("4반", ["20251 최나무"])):
+            self.t.put("/api/rosters", json={"name": room, "students": names})
+            self.addCleanup(self.t.delete, "/api/rosters", params={"name": room})
+        self.ids = [str(self.t.post(self.url + "/items/own", json=it).json()["id"]) for it in self.ITEMS]
+
+    def open(self, room="3반", begin=True, **options):
+        r = self.t.post(self.url + "/exam", json={"room": room, **options})
+        self.assertEqual(r.status_code, 200, r.text)
+        if begin:
+            self.t.post(self.url + "/exam/begin")
+        return self.state()["exam"]["code"]
+
+    def me(self, name, room="3반"):
+        return next(p["code"] for p in self.t.get("/api/rosters/codes", params={"name": room}).json()["people"] if p["name"] == name)
+
+    def state(self):
+        return self.t.get(self.url).json()
+
+    def enter(self, code, name, status=200, start=True, room="3반"):
+        c = TestClient(exam.student_app)
+        r = c.post("/api/enter", json={"code": code, "me": name if name.isascii() else self.me(name, room), "start": start})
+        self.assertEqual(r.status_code, status, r.text)
+        return c if start else r.json()
+
+    def answers(self, *values):
+        return {"answers": dict(zip(self.ids, values))}
+
+    def marks(self, name):
+        got = next(s["marks"] for s in self.state()["result"]["students"] if s["name"] == name)
+        return [got.get(i) for i in self.ids]
+
+    def test_whole_exam(self):
+        code = self.open()
+        self.assertEqual(self.t.delete(f"/api/items/{self.ids[0]}").status_code, 409)  # 보는 동안 문항을 바꾸지 못한다.
+        a = self.enter(f"{code[:3]} {code[3:]}", "20241 김하늘")
+        paper = a.get("/api/exam")
+        for hidden in ("answer\"", "explanation", "misconceptions", "rubric", "엽록소", "accepted", "source"):
+            self.assertNotIn(hidden, paper.text)
+        a.put("/api/answers", json=self.answers("1", "X"))
+        self.assertEqual(a.get("/api/exam").json()["answers"], {self.ids[0]: "1", self.ids[1]: "X"})  # 새로고침해도 남는다.
+        self.assertEqual(self.marks("20241 김하늘"), [None] * 4)
+        a.post("/api/submit", json=self.answers("1", "X", "엽 록소", "잎에서 물이 나간다"))
+        self.assertEqual(self.marks("20241 김하늘"), [1, 0, 1, None])
+        a.put("/api/answers", json=self.answers("0", "O"))  # 제출한 뒤에는 바뀌지 않는다.
+        self.assertEqual(self.marks("20241 김하늘"), [1, 0, 1, None])
+        done = a.get("/api/exam").json()
+        self.assertEqual((done["submitted"], done["items"]), (True, []))  # 끝나기 전에는 정답을 보내지 않는다.
+        self.assertTrue(self.enter(code, "20241 김하늘", start=False)["submitted"])
+        b = self.enter(code, "20242 이바다")
+        b.put("/api/answers", json=self.answers("0", "", "엽록체"))
+        self.t.post(self.url + "/exam/close")
+        self.assertEqual(self.marks("20242 이바다"), [0, 0, None, 0])  # 풀던 답을 걷고, 다르게 쓴 단답은 교사가 본다.
+        self.enter(code, "20243 박구름", 404)
+        self.assertEqual(self.marks("20243 박구름"), [None] * 4)  # 결시한 학생도 채점표에 남는다.
+        s = self.state()["result"]
+        next(x for x in s["students"] if x["name"] == "20241 김하늘")["marks"][self.ids[3]] = 0.6
+        self.t.put(self.url + "/result", json=s)
+        shown = a.get("/api/exam").json()
+        self.assertEqual((shown["marks"][self.ids[3]], shown["items"][2]["answer"]), (0.6, "엽록소"))
+        self.assertEqual(self.t.get(self.url + "/result.xlsx").status_code, 200)
+        self.t.post(self.url + "/plans/하")
+        self.assertIn("실제로 쓴 오답: '핵' 1명", fake_llm.plan_prompt)
+        self.assertNotIn("20242 이바다", fake_llm.plan_prompt)
+
+    def test_late_save_from_teacher_keeps_new_submission(self):
+        code = self.open()
+        old = self.state()["result"]
+        self.enter(code, "20241 김하늘").post("/api/submit", json=self.answers("1", "O"))
+        self.t.put(self.url + "/result", json=old)
+        self.assertEqual(self.marks("20241 김하늘"), [1, 1, 0, 0])
+
+    def test_personal_code(self):
+        code, mine = self.open(minutes=15), self.me("20241 김하늘")
+        self.assertRegex(mine, "^[A-HJKMNP-Z2-9]{6}$")
+        info = self.enter(code, f"{mine[:3].lower()} {mine[3:]}", start=False)  # 소문자나 띄어쓰기는 상관없다.
+        self.assertEqual((info["name"], info["room"], info["count"], info["minutes"], info["going"]), ("20241 김하늘", "3반", 4, 15, False))
+        self.assertEqual(self.state()["exam"]["entries"], [])  # 확인만 한 학생은 아직 시작하지 않았다.
+        self.enter(code, "20251 최나무", 404, room="4반")
+        self.enter(code, "ZZZZZZ", 404)
+        old = self.enter(code, "20241 김하늘")
+        old.put("/api/answers", json=self.answers("1"))
+        started = self.state()["exam"]["entries"][0]["started"]
+        new = self.enter(code, "20241 김하늘")  # 기기를 바꾸어도 이어서 풀고, 먼저 쓰던 기기는 나간다.
+        self.assertEqual(new.get("/api/exam").json()["answers"], {self.ids[0]: "1"})
+        self.assertEqual(old.put("/api/answers", json=self.answers("0")).status_code, 401)
+        self.assertEqual([e["started"] for e in self.state()["exam"]["entries"]], [started])
+
+    def test_codes_stay_when_class_changes(self):
+        before = self.me("20241 김하늘")
+        self.t.put("/api/rosters", json={"name": "3반", "students": ["20241 김하늘", "20244 정바람"]})
+        self.assertEqual(self.me("20241 김하늘"), before)
+        self.assertEqual(len({before, self.me("20244 정바람")}), 2)
+        self.t.post("/api/rosters/codes", params={"name": "3반"})
+        self.assertNotEqual(self.me("20241 김하늘"), before)
+        self.assertEqual(self.t.get("/api/rosters/codes", params={"name": "없는 반"}).status_code, 404)
+        self.assertEqual(self.t.post(self.url + "/exam", json={"room": "없는 반"}).status_code, 422)
+        with patch("chaeum.pdf.render", lambda url: url.encode()):
+            self.assertIn("view=codes&room=3", self.t.get("/api/rosters/codes.pdf", params={"name": "3반"}).text)
+
+    def test_time_runs_out(self):
+        code = self.open(minutes=10)
+        a = self.enter(code, "20241 김하늘")
+        self.assertLessEqual(a.get("/api/exam").json()["left"], 600)
+        a.put("/api/answers", json=self.answers("1"))
+        with db.connect() as con:
+            con.execute("UPDATE exam SET begun='2020-01-01T00:00:00'")
+        self.assertTrue(a.put("/api/answers", json=self.answers("0")).json()["submitted"])
+        self.assertEqual(self.marks("20241 김하늘"), [1, 0, 0, 0])
+        self.assertFalse(self.state()["exam"]["open"])  # 시간이 다 되면 저절로 끝난다.
+
+    def test_waiting_room(self):
+        code = self.open(begin=False, minutes=10)
+        a = self.enter(code, "20241 김하늘")
+        paper = a.get("/api/exam")
+        self.assertTrue(paper.json()["waiting"])
+        self.assertNotIn("광합성이 일어나는 곳", paper.text)  # 시작하기 전에는 문항이 보이지 않는다.
+        self.assertEqual(a.put("/api/answers", json=self.answers("1")).status_code, 409)
+        self.t.post(self.url + "/exam/begin")
+        paper = a.get("/api/exam").json()
+        self.assertEqual((len(paper["items"]), 590 < paper["left"] <= 600), (4, True))
+        self.t.post(self.url + "/exam/more", json={"minutes": 5})
+        self.assertGreater(a.put("/api/answers", json=self.answers("1")).json()["left"], 890)
+
+    def test_cancel_before_start(self):
+        code = self.open(begin=False)
+        a = self.enter(code, "20241 김하늘")
+        self.t.post(self.url + "/exam/close")
+        self.assertEqual(a.get("/api/exam").status_code, 401)
+        self.assertEqual((self.marks("20241 김하늘"), self.state()["exam"]["entries"]), ([None] * 4, []))
+        self.open(begin=False)
+        self.assertEqual(self.state()["exam"]["begun"], "")
+
+    def test_answer_key_corrected_after_exam(self):
+        code = self.open(show=False)
+        a = self.enter(code, "20241 김하늘")
+        a.post("/api/submit", json=self.answers("0", "O", "초록", "답"))
+        self.t.post(self.url + "/exam/close")
+        self.assertEqual(a.get("/api/exam").json()["items"], [])  # 정답을 보이지 않기로 한 시험
+        self.t.put(self.url + "/result", json=self.state()["result"])
+        self.t.put(f"/api/items/{self.ids[0]}", json={**self.ITEMS[0], "answer": 0})
+        self.assertEqual(self.marks("20241 김하늘"), [1, 1, None, None])
+
+    def test_seat_can_be_reset(self):
+        code = self.open()
+        a = self.enter(code, "20241 김하늘")
+        a.post("/api/submit", json=self.answers("1"))
+        self.t.put(self.url + "/result", json=self.state()["result"])
+        self.t.delete(self.url + "/exam/entry", params={"name": "20241 김하늘"})
+        self.assertEqual(a.get("/api/exam").status_code, 401)
+        self.assertEqual(self.marks("20241 김하늘"), [None] * 4)
+        self.enter(code, "20241 김하늘")
+
+    def test_student_server_has_nothing_else(self):
+        c = TestClient(exam.student_app)
+        for path in ("/api/lessons", self.url, "/app.js", "/index.html", "/docs", "/openapi.json"):
+            self.assertEqual(c.get(path).status_code, 404, path)
+        self.assertEqual(c.get("/").status_code, 200)
+
+    def test_guessing_codes_is_slowed(self):
+        self.open()
+        for _ in range(20):
+            self.enter("000000", "20241 김하늘", 404)
+        self.enter("000000", "20241 김하늘", 429)
+
+    def test_short_answer_written_differently(self):
+        item = {"type": "short", "answer": "41,819원", "accepted": []}
+        for text, want in (("41819 원.", 1), ("41,819원", 1), ("4,1819원", None), ("  ", 0), (None, None)):
+            self.assertEqual(exam.grade(item, text), want, text)
+        self.assertIsNone(exam.grade({"type": "short", "answer": "3.5", "accepted": []}, "35"))
 
 
 class ApiTest(unittest.TestCase):

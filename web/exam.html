@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>시험 - 채움</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<style>
+:root { color-scheme: light; --ink: #1b2621; --soft: #5b6861; --line: #e2e8e4; --edge: #cbd5cf; --pine: #0f5b41; --mint: #e9f4ee; --pen: #c2352b;
+  font: 16px/1.65 "Pretendard Variable", Pretendard, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: #f6f8f7; word-break: keep-all; overflow-wrap: anywhere; }
+h1, h2, p, ol { margin: 0; padding: 0; } ol { list-style: none; }
+h1 { font-size: 1.45rem; line-height: 1.35; letter-spacing: -.02em; }
+button, input, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid #4aa57d; outline-offset: 2px; }
+[hidden] { display: none !important; }
+.muted { color: var(--soft); font-size: .92rem; }
+.card { background: #fff; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 1px 2px #1b26210a, 0 4px 14px #1b262108; }
+.btn { min-height: 48px; padding: 9px 24px; border: 1px solid var(--edge); border-radius: 10px; background: #fff; font-weight: 650; cursor: pointer; }
+.btn.primary { border-color: var(--pine); background: var(--pine); color: #fff; }
+.btn:disabled { opacity: .55; }
+.door { max-width: 400px; margin: 9vh auto 0; padding: 0 18px; }
+.brand { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; font-size: 1.3rem; font-weight: 800; letter-spacing: -.03em; }
+.door .card { display: grid; gap: 16px; padding: 26px 24px; }
+.door p { overflow-wrap: anywhere; }
+label.field { display: grid; gap: 6px; font-weight: 600; font-size: .94rem; }
+input[type=text], textarea { width: 100%; padding: 11px 13px; border: 1px solid var(--edge); border-radius: 10px; background: #fff; font-weight: 400; font-size: 1rem; }
+input[type=text]:focus, textarea:focus { outline: 0; border-color: var(--pine); box-shadow: 0 0 0 3px #0f5b4124; }
+.code { font-size: 1.5rem; font-weight: 700; letter-spacing: .18em; text-align: center; }
+::placeholder { color: #75827b; font-weight: 400; }
+input.code { text-transform: uppercase; } input.code::placeholder { font-weight: 400; }
+dl { display: grid; gap: 7px; margin: 0; padding: 14px 16px; border-radius: 10px; background: #f6f8f7; } dl div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 10px; } dt { color: var(--soft); } dd { margin: 0; font-weight: 600; }
+.door .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; } .door .row .btn { padding-inline: 8px; }
+.bad { color: var(--pen); font-weight: 600; }
+.top { position: sticky; top: 0; z-index: 2; background: #fff; border-bottom: 1px solid var(--line); }
+.top > div { max-width: 1180px; margin: 0 auto; padding: 11px 18px; display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.top b { display: block; line-height: 1.35; } .top .side { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.top .side { display: flex; align-items: baseline; gap: 12px; } .top .side b { font-size: 1.7rem; letter-spacing: -.01em; } .top .late { color: var(--pen); }
+.item { scroll-margin-top: 88px; }
+#note { position: fixed; left: 50%; bottom: 22px; z-index: 5; transform: translateX(-50%); max-width: calc(100vw - 32px); padding: 11px 18px; border-radius: 10px; background: var(--ink); color: #fff; font-weight: 600; } #note:empty { display: none; }
+.room { max-width: 1180px; margin: 0 auto; padding: 24px 18px 70px; display: grid; grid-template-columns: minmax(0, 1fr) 304px; gap: 20px; align-items: start; }
+main.paper { display: grid; gap: 16px; min-width: 0; }
+/* 답안 표 */
+.sheet { position: sticky; top: 92px; display: flex; flex-direction: column; max-height: calc(100vh - 112px); overflow: hidden; }
+.sheet h2 { display: flex; justify-content: space-between; align-items: baseline; padding: 15px 18px 12px; font-size: 1.02rem; border-bottom: 1px solid var(--line); }
+.sheet ol { overflow-y: auto; }
+.sheet li { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: center; min-height: 44px; border-bottom: 1px solid var(--line); }
+.sheet li > a { align-self: stretch; display: grid; place-items: center; background: #f6f8f7; border-right: 1px solid var(--line); color: var(--soft); font-weight: 650; text-decoration: none; font-variant-numeric: tabular-nums; }
+.sheet li.on > a { background: var(--mint); color: var(--pine); } .sheet li > a:hover { background: var(--line); }
+.bubs { display: flex; gap: 9px; padding: 0 14px; } .bubs button { width: 30px; height: 30px; padding: 0; border: 1px solid var(--edge); border-radius: 50%; background: #fff; color: var(--soft); font-size: .88rem; font-weight: 600; line-height: 1; cursor: pointer; }
+.bubs button:hover { border-color: var(--pine); } .bubs [aria-pressed=true] { border-color: var(--pine); background: var(--pine); color: #fff; }
+.words { overflow: hidden; padding: 0 14px; border: 0; background: none; text-align: left; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; }
+.sheet .foot { display: grid; gap: 9px; padding: 14px 16px 16px; border-top: 1px solid var(--line); margin-top: -1px; background: #fff; } .sheet .foot .btn { width: 100%; }
+#fold { display: none; }
+.dot { display: inline-block; width: 9px; height: 9px; margin-right: 8px; border-radius: 50%; background: #2f9c6b; animation: beat 1.6s ease-in-out infinite; } @keyframes beat { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+.item { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 6px; padding: 20px 20px 22px 14px; }
+.item > b { color: var(--pine); font-size: 1.15rem; line-height: 1.5; text-align: center; }
+.q { font-weight: 600; font-size: 1.05rem; white-space: pre-wrap; }
+.keepline { white-space: nowrap; }
+.view { margin-top: 10px; padding: 9px 15px 11px; border: 1px solid #aebdb5; border-radius: 9px; font-weight: 400; }
+.view b { display: block; text-align: center; font-weight: 600; }
+.picks { display: grid; gap: 8px; margin-top: 14px; }
+.picks.ox { grid-template-columns: 1fr 1fr; max-width: 260px; text-align: center; }
+.picks label { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 9px; align-items: start; padding: 10px 13px; border: 1px solid var(--edge); border-radius: 10px; cursor: pointer; }
+.picks.ox label { display: block; font-size: 1.2rem; font-weight: 700; }
+.picks input { position: absolute; opacity: 0; }
+.picks label:hover { background: #f7fbf9; }
+.picks label:has(:checked) { border-color: var(--pine); background: var(--mint); box-shadow: inset 0 0 0 1px var(--pine); font-weight: 600; }
+.picks label:has(:focus-visible) { outline: 3px solid #4aa57d; outline-offset: 2px; }
+.picks span { white-space: pre-wrap; }
+.write { margin-top: 14px; } textarea { min-height: 130px; line-height: 1.6; resize: vertical; }
+.end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+div.mine { margin-top: 12px; display: grid; gap: 5px; } .mine .yes { color: var(--pine); font-weight: 700; } .mine .no { color: var(--pen); font-weight: 700; }
+.mine p { white-space: pre-wrap; }
+dialog { width: min(380px, calc(100vw - 32px)); padding: 24px; border: 0; border-radius: 14px; color: var(--ink); box-shadow: 0 18px 50px #1b262133; }
+dialog::backdrop { background: #1b262159; } dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; } dialog .btn { min-height: 44px; padding: 7px 18px; }
+@media (max-width: 860px) {
+  .room { grid-template-columns: minmax(0, 1fr); padding: 16px 14px 110px; }
+  .top .side b { font-size: 1.4rem; }
+  .sheet { position: fixed; inset: auto 0 0; z-index: 3; max-height: 72vh; border-radius: 16px 16px 0 0; border-width: 1px 0 0; box-shadow: 0 -6px 24px #1b26211f; }
+  .sheet .foot { grid-template-columns: 1fr 1fr; padding: 10px 14px 12px; } .sheet .foot .muted, .sheet .foot .bad { display: none; } .sheet .foot .bad { display: block; grid-column: 1 / -1; }
+  #fold { display: block; } .sheet:not(.show) > h2, .sheet:not(.show) > ol { display: none; }
+  .marks .foot { display: none; } .marks { position: static; max-height: none; border-radius: 14px; border-width: 1px; order: -1; box-shadow: none; } .marks:not(.show) > h2 { display: flex; } .marks:not(.show) > ol { display: grid; grid-template-columns: 1fr 1fr; }
+  .door .end { display: none; }
+  #note { bottom: 92px; }
+}
+@media (max-width: 480px) { .item { padding: 17px 14px 18px 8px; } }
+</style>
+</head>
+<body>
+<div id="app"></div><div id="note" role="status"></div>
+<dialog id="ask"><form method="dialog"><p id="ask-text"></p><div class="row"><button class="btn" value="">더 풀기</button><button class="btn primary" value="yes">제출</button></div></form></dialog>
+<script type="module">
+import { questionHtml, esc, api, score } from "/common.js";
+const app = document.getElementById("app"), $ = (s, root = document) => root.querySelector(s);
+const brand = '<div class="brand"><img src="/icon.svg" alt="" width="30" height="30">채움 시험</div>';
+let end = 0, paper = null, answers = {}, saveTimer = 0, clock = 0, watch = 0, ending = false, dirty = false;
+
+function door(message = "") {
+  stop();
+  app.innerHTML = `<div class="door">${brand}<form class="card">
+    <label class="field">시험 코드<input type="text" class="code" id="code" inputmode="numeric" autocomplete="off" maxlength="9" placeholder="000 000" required></label>
+    <label class="field">개인 코드<input type="text" class="code" id="me" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="9" placeholder="ABC 234" required></label>
+    <p class="bad" role="alert" ${message ? "" : "hidden"}>${esc(message)}</p><button class="btn primary">확인</button></form></div>`;
+  const form = $("form", app), code = $("#code"), me = $("#me");
+  // 세 글자마다 띄어 보여 주고, 시험 코드를 다 넣으면 개인 코드 칸으로 넘어간다.
+  const tidy = (el, drop) => { const v = el.value.toUpperCase().replace(drop, "").slice(0, 6); el.value = v.length > 3 ? `${v.slice(0, 3)} ${v.slice(3)}` : v; return v.length === 6; };
+  code.oninput = () => { if (code.selectionStart === code.value.length && tidy(code, /\D/g)) me.focus(); };
+  me.oninput = () => { if (me.selectionStart === me.value.length) tidy(me, /[^A-Z0-9]/g); };
+  code.focus();
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const body = { code: $("#code").value, me: $("#me").value };
+    attempt(form, async () => ready(body, await api("/enter", "POST", body)));
+  };
+}
+async function attempt(box, fn) {
+  const button = $(".btn.primary", box), bad = $(".bad", box);
+  button.disabled = true; bad.hidden = true;
+  try { await fn(); } catch (e) { bad.textContent = e.message; bad.hidden = false; button.disabled = false; }
+}
+// 이름을 확인하고 준비 화면으로 들어간다. 선생님이 시작하면 시험 화면으로 바뀐다.
+function ready(body, info) {
+  const row = (k, v) => v ? `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>` : "";
+  app.innerHTML = `<div class="door">${brand}<div class="card"><div><h1>${esc(info.title)}</h1><p class="muted">${esc(info.lesson)}</p></div>
+    <dl>${row("반", info.room)}${row("학생", info.name)}${row("문항", `${info.count}개`)}${row("시험 시간", info.minutes ? `${info.minutes}분` : "제한 없음")}</dl>
+    <p class="bad" role="alert" hidden></p><div class="row"><button class="btn" id="back">다시 입력</button><button class="btn primary">${info.submitted ? "결과 보기" : info.going ? "이어서 풀기" : info.begun ? "시험 시작" : "준비 완료"}</button></div></div></div>`;
+  $("#back").onclick = () => door();
+  $(".btn.primary", app).onclick = () => attempt(app, async () => { await api("/enter", "POST", { ...body, start: true }); await load(); });
+}
+function stop() { clearInterval(clock); clearInterval(watch); clearTimeout(saveTimer); clock = watch = 0; }
+
+async function load() {
+  paper = await api("/exam");
+  if (paper.submitted) return done();
+  if (paper.waiting) return lobby();
+  answers = paper.answers; ending = false;
+  draw();
+}
+function lobby() {
+  stop();
+  const row = (k, v) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`;
+  app.innerHTML = `<div class="door">${brand}<div class="card"><div><h1>${esc(paper.title)}</h1><p class="muted">${esc(paper.lesson)}</p></div>
+    <dl>${row("반", paper.room)}${row("학생", paper.name)}${row("문항", `${paper.count}개`)}${row("시험 시간", paper.minutes ? `${paper.minutes}분` : "제한 없음")}</dl>
+    <p><span class="dot"></span><b>준비되었습니다</b></p><p class="muted" id="wait">선생님이 시작하면 시험 화면으로 자동으로 바뀝니다.</p></div></div>`;
+  watch = setInterval(async () => {
+    try {
+      const next = await api("/exam");
+      if (!watch) return;
+      if (!next.waiting) return await load();
+      $("#wait").textContent = "선생님이 시작하면 시험 화면으로 자동으로 바뀝니다."; $("#wait").className = "muted";
+    } catch (e) {
+      if (e.status === 401) return door("시험이 취소되었거나 다른 기기에서 들어왔습니다. 코드를 다시 넣어 주세요.");
+      if ($("#wait")) { $("#wait").textContent = "연결이 끊겼습니다. 다시 연결하고 있습니다."; $("#wait").className = "bad"; }
+    }
+  }, 1500);
+}
+const filled = () => paper.items.filter((it) => (answers[it.id] ?? "").trim()).length;
+function field(it) {
+  const mine = answers[it.id] ?? "";
+  if (it.type === "choice" || it.type === "ox") {
+    const list = it.type === "ox" ? ["O", "X"].map((v) => [v, v]) : it.choices.map((c, i) => [String(i), c]);
+    return `<div class="picks ${it.type}" role="radiogroup">${list.map(([v, text], i) => `<label><input type="radio" name="q${it.id}" value="${v}" ${v === mine ? "checked" : ""}>${it.type === "ox" ? text : `<span>${i + 1}</span><span>${esc(text)}</span>`}</label>`).join("")}</div>`;
+  }
+  return it.type === "short" ? `<input class="write" type="text" name="q${it.id}" maxlength="200" autocomplete="off" aria-label="답" placeholder="답" value="${esc(mine)}">`
+    : `<textarea class="write" name="q${it.id}" maxlength="3000" aria-label="답" placeholder="답">${esc(mine)}</textarea>`;
+}
+function draw() {
+  stop();
+  document.title = `${paper.title} - 채움`;
+  app.innerHTML = `<header class="top"><div><div><b>${esc(paper.title)}</b><span class="muted">${esc(paper.name)}</span></div><div class="side">${paper.left === null ? "" : '<span class="muted">남은 시간</span>'}<b id="left"></b></div></div></header>
+    <div class="room"><main class="paper">${paper.items.map((it, i) => `<section class="card item" id="q${i + 1}"><b>${i + 1}</b><div>${questionHtml(it)}${field(it)}</div></section>`).join("")}</main>
+    <aside class="card sheet" aria-label="답안"><h2>답안 <span class="muted" id="count"></span></h2><ol id="rows"></ol>
+      <div class="foot"><span class="muted" id="saved">답은 자동으로 저장됩니다.</span><button type="button" class="btn" id="fold"></button><button type="button" class="btn primary" id="submit">제출하기</button></div></aside></div>`;
+  count();
+  const wrote = () => { dirty = true; count(); clearTimeout(saveTimer); saveTimer = setTimeout(save, 700); };
+  $("main").oninput = (e) => { answers[e.target.name.slice(1)] = e.target.value; wrote(); };
+  // 답안 표에서 번호를 누르면 그 문항으로 가고, 동그라미를 누르면 바로 답을 고른다.
+  $("#rows").onclick = (e) => {
+    const b = e.target.closest("[data-v]"), row = e.target.closest("li");
+    if (!row) return;
+    e.preventDefault();
+    if (!b) { fold(false); return jump(+row.dataset.n + 1); }
+    const { id } = paper.items[row.dataset.n];
+    answers[id] = b.dataset.v;
+    [...document.getElementsByName(`q${id}`)].forEach((x) => (x.checked = x.value === b.dataset.v));
+    wrote();
+    $(`#rows li[data-n="${row.dataset.n}"] [data-v="${b.dataset.v}"]`).focus({ preventScroll: true });
+  };
+  $("#fold").onclick = () => fold(!$(".sheet").classList.contains("show"));
+  $("#submit").onclick = () => {
+    const rest = blank();
+    $("#ask-text").textContent = rest.length ? `${rest.slice(0, 10).join(", ")}번${rest.length > 10 ? ` 등 ${rest.length}문항` : ""}을 아직 풀지 않았습니다. 제출할까요?` : "제출하면 고칠 수 없습니다. 제출할까요?";
+    $("#ask form").onsubmit = (e) => { if (e.submitter?.value === "yes") submit(); else if (rest.length) jump(rest[0]); };
+    $("#ask").showModal();
+  };
+  if (paper.left !== null) {
+    end = Date.now() + paper.left * 1000;
+    let last = Infinity;
+    const tick = () => {
+      const s = Math.max(0, Math.round((end - Date.now()) / 1000));
+      for (const m of [5, 1]) if (last !== Infinity && last > m * 60 && s <= m * 60) note(`${m}분 남았습니다.`);
+      last = s;
+      $("#left").textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+      $("#left").classList.toggle("late", s <= 60);
+      if (!s) submit();
+    };
+    tick();
+    if (!ending) clock = setInterval(tick, 1000);
+  }
+  // 선생님이 시험을 끝냈는지 살피고, 저장하지 못한 답이 있으면 다시 보낸다.
+  watch = setInterval(save, 5000);
+}
+function fold(show) { $(".sheet").classList.toggle("show", show); count(); }
+const blank = () => paper.items.map((it, i) => (answers[it.id] ?? "").trim() ? 0 : i + 1).filter(Boolean);
+const jump = (n) => $(`#q${n}`).scrollIntoView({ behavior: "smooth", block: "start" });
+let noteTimer = 0;
+function note(text) { clearTimeout(noteTimer); $("#note").textContent = text; noteTimer = setTimeout(() => ($("#note").textContent = ""), 5000); }
+function count() {
+  const all = `${filled()} / ${paper.items.length}`;
+  $("#count").textContent = `${all} 풀었음`;
+  $("#fold").textContent = $(".sheet").classList.contains("show") ? "답안 접기" : `답안 보기 ${all}`;
+  const top = $("#rows").scrollTop;
+  $("#rows").innerHTML = paper.items.map((it, i) => {
+    const mine = (answers[it.id] ?? "").trim(), list = it.type === "ox" ? ["O", "X"] : it.type === "choice" ? it.choices.map((_, n) => String(n)) : null;
+    return `<li data-n="${i}" class="${mine ? "on" : ""}"><a href="#q${i + 1}" aria-label="${i + 1}번 ${mine ? "풀었음" : "안 풀었음"}">${i + 1}</a>${list
+      ? `<div class="bubs">${list.map((v) => `<button type="button" data-v="${v}" aria-pressed="${v === mine}" aria-label="${i + 1}번 답 ${it.type === "ox" ? v : +v + 1}">${it.type === "ox" ? v : +v + 1}</button>`).join("")}</div>`
+      : `<button type="button" class="words ${mine ? "" : "muted"}">${mine ? esc(mine) : "안 씀"}</button>`}</li>`;
+  }).join("");
+  $("#rows").scrollTop = top;
+}
+async function save() {
+  if (ending) return;
+  dirty = false;
+  try {
+    const { submitted, left } = await api("/answers", "PUT", { answers });
+    if (submitted) return await load();
+    if (left > (end - Date.now()) / 1000 + 20) note("시험 시간이 늘었습니다.");
+    if (typeof left === "number") end = Date.now() + left * 1000; // 선생님이 시간을 더 주면 따라 늘어난다.
+    if ($("#saved")) { $("#saved").textContent = "저장했습니다."; $("#saved").className = "muted"; }
+  } catch (e) {
+    dirty = true;
+    if (e.status === 401) return door(e.message);
+    if ($("#saved")) { $("#saved").textContent = "저장하지 못했습니다. 연결을 확인해 주세요. 다시 저장하고 있습니다."; $("#saved").className = "bad"; }
+  }
+}
+async function submit() {
+  if (ending) return;
+  ending = true; stop();
+  $("#ask").close();
+  const button = $("#submit");
+  button.disabled = true; button.textContent = "제출하는 중";
+  try { await api("/submit", "POST", { answers }); dirty = false; await load(); }
+  catch (e) {
+    if (e.status === 401) return door(e.message);
+    $("#saved").textContent = "제출하지 못했습니다. 다시 보내고 있습니다."; $("#saved").className = "bad";
+    setTimeout(() => { ending = false; submit(); }, 3000);
+  }
+}
+function done() {
+  stop(); dirty = false;
+  if (!paper.items.length) {
+    app.innerHTML = `<div class="door">${brand}<div class="card"><h1>제출했습니다</h1><p>${esc(paper.name)} 학생의 답안을 받았습니다.</p>${paper.open ? '<p class="muted">선생님이 시험을 끝낼 때까지 기다려 주세요.</p>' : ""}</div></div>`;
+    if (paper.open) watch = setInterval(async () => { const next = await api("/exam").catch((e) => e.status === 401 ? door(e.message) : null); if (next && !next.open) { paper = next; done(); } }, 10000);
+    return;
+  }
+  const marks = paper.marks, wait = paper.items.filter((it) => typeof marks[it.id] !== "number").length;
+  const said = (it, v) => it.type === "choice" ? `${+v + 1}번 ${it.choices[+v] ?? ""}` : String(v);
+  const word = (m) => m === 1 ? "맞음" : m === 0 ? "틀림" : typeof m === "number" ? "부분 점수" : "채점 전", tone = (m) => m === 1 ? "yes" : m === 0 ? "no" : "muted";
+  app.innerHTML = `<header class="top"><div><div><b>${esc(paper.title)}</b><span class="muted">${esc(paper.name)}</span></div><div class="side"><span class="muted">${wait ? `${wait}문항 채점 전` : ""}</span><b>${score({ marks }, paper.items) ?? "-"}점</b></div></div></header>
+    <div class="room"><main class="paper">${paper.items.map((it, i) => { const m = marks[it.id], v = paper.answers[it.id] ?? ""; return `<section class="card item" id="q${i + 1}"><b>${i + 1}</b><div>${questionHtml(it)}<div class="mine">
+      <p><span class="${tone(m)}">${word(m)}</span> 내 답: ${v.trim() ? esc(said(it, v)) : "쓰지 않음"}</p>
+      <p><b>${it.type === "essay" ? "모범답안" : "정답"}</b> ${esc(said(it, it.answer))}</p>${it.explanation ? `<p class="muted">${esc(it.explanation)}</p>` : ""}</div></div></section>`; }).join("")}</main>
+    <aside class="card sheet marks mine"><h2>채점 결과</h2><ol>${paper.items.map((it, i) => `<li><a href="#q${i + 1}" data-n="${i + 1}">${i + 1}</a><span class="words ${tone(marks[it.id])}">${word(marks[it.id])}</span></li>`).join("")}</ol></aside></div>`;
+  $(".marks").onclick = (e) => { const a = e.target.closest("a"); if (a) { e.preventDefault(); jump(a.dataset.n); } };
+}
+addEventListener("beforeunload", (e) => { if (dirty) e.preventDefault(); });
+load().catch((e) => door(e.status === 401 ? "" : e.message));
+</script>
+</body>
+</html>

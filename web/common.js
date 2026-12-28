@@ -38,7 +38,7 @@ export const answerText = (it) => (it.type === "choice" ? `${it.answer + 1}번` 
 
 // 학생 한 명의 점수. 채점한 문항만 센다.
 export function score(student, items) {
-  const marks = items.map((it) => student.marks[it.id]).filter((m) => m === 0 || m === 1);
+  const marks = items.map((it) => student.marks[it.id]).filter((m) => typeof m === "number");
   return marks.length ? Math.round((marks.reduce((a, b) => a + b, 0) / marks.length) * 100) : null;
 }
 export const levelOf = (value, cut) => (value === null ? "" : value >= cut.high ? "상" : value >= cut.mid ? "중" : "하");

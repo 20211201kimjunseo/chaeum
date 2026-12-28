@@ -29,6 +29,15 @@ CREATE TABLE IF NOT EXISTS result(
 CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS roster(
   name TEXT PRIMARY KEY, students TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS exam(
+  set_id INTEGER PRIMARY KEY REFERENCES qset(id) ON DELETE CASCADE, code TEXT NOT NULL UNIQUE, open INTEGER NOT NULL,
+  minutes INTEGER NOT NULL DEFAULT 0, show INTEGER NOT NULL DEFAULT 1, room TEXT NOT NULL, begun TEXT NOT NULL DEFAULT '', created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS person(
+  code TEXT PRIMARY KEY, room TEXT NOT NULL REFERENCES roster(name) ON DELETE CASCADE, name TEXT NOT NULL, UNIQUE(room, name));
+CREATE TABLE IF NOT EXISTS entry(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, set_id INTEGER NOT NULL REFERENCES exam(set_id) ON DELETE CASCADE,
+  room TEXT NOT NULL, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, started TEXT NOT NULL, submitted TEXT NOT NULL DEFAULT '',
+  answers TEXT NOT NULL DEFAULT '{}', UNIQUE(set_id, name));
 CREATE INDEX IF NOT EXISTS page_lesson ON page(lesson_id);
 CREATE INDEX IF NOT EXISTS item_set ON item(set_id);
 """
@@ -99,6 +108,7 @@ def items(con, set_id: int) -> list[dict]:
 
 
 def full_set(con, set_id: int) -> dict | None:
+    from . import exam  # exam 이 db 를 쓰므로 여기서 부른다.
     row = con.execute("SELECT * FROM qset WHERE id=?", (set_id,)).fetchone()
     if not row:
         return None
@@ -108,5 +118,10 @@ def full_set(con, set_id: int) -> dict | None:
                     for r in con.execute("SELECT * FROM plan WHERE set_id=?", (set_id,))}
     res = con.execute("SELECT data FROM result WHERE set_id=?", (set_id,)).fetchone()
     base = settings(con)
-    out["result"] = json.loads(res["data"]) if res else {"students": [], "cut": {"high": base["high"], "mid": base["mid"]}}
+    result = json.loads(res["data"]) if res else {"students": [], "cut": {"high": base["high"], "mid": base["mid"]}}
+    row = con.execute("SELECT * FROM exam WHERE set_id=?", (set_id,)).fetchone()
+    seats = exam.entries(con, set_id) if row else []
+    out["result"] = exam.merge(result, out["items"], seats)
+    out["exam"] = {**{k: row[k] for k in ("code", "minutes", "room", "begun")}, "ends": str(exam.deadline(row) or ""), **{k: bool(row[k]) for k in ("open", "show")},
+                   "entries": [{k: e[k] for k in ("name", "started", "submitted", "answers")} for e in seats]} if row else None
     return out

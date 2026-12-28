@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, db, generate, llm, pdf, report, roster
+from . import config, db, exam, generate, llm, pdf, report, roster
 from .extract import ExtractError, extract
 from .retrieval import Index
 
@@ -22,6 +22,7 @@ Level = Literal["하", "중", "상"]
 @asynccontextmanager
 async def lifespan(_app):
     db.init()
+    exam.resume()
     yield
 
 
@@ -272,8 +273,11 @@ def create_set(lesson_id: int, body: SetRequest):
 @app.get("/api/sets/{set_id}")
 def get_set(set_id: int):
     with db.connect() as con:
+        exam.collect(con, set_id)
         out = _need(db.full_set(con, set_id), "평가지")
         lesson = db.lesson(con, out["lesson_id"])
+        if out["exam"]:
+            out["exam"]["address"] = exam.address()
         out["school"] = db.settings(con)["school"]
         out["lesson"] = {k: lesson[k] for k in ("id", "title", "subject", "grade", "unit")}
         return out
@@ -333,6 +337,12 @@ def _item_row(con, item_id: int):
     return _need(con.execute("SELECT * FROM item WHERE id=?", (item_id,)).fetchone(), "문항")
 
 
+def _not_in_exam(con, set_id: int) -> None:
+    """학생이 풀고 있는 동안에는 문항을 바꾸지 않는다."""
+    if con.execute("SELECT 1 FROM exam WHERE set_id=? AND open=1", (set_id,)).fetchone():
+        raise HTTPException(409, "시험을 보는 중입니다. 시험을 끝낸 뒤에 문항을 바꿔 주세요.")
+
+
 def _check_item(kind: str, body: ItemEdit) -> None:
     if not body.question.strip():
         raise HTTPException(422, "문항을 적어 주세요.")
@@ -360,6 +370,7 @@ def _append(con, set_id: int, data: dict) -> int:
 
 
 def _room(con, set_id: int) -> tuple[dict, list[dict], list[dict]]:
+    _not_in_exam(con, set_id)
     lesson, pages, qset = _material(con, set_id)
     previous = db.items(con, set_id)
     if qset["status"] == "running":
@@ -407,12 +418,15 @@ def add_own_item(set_id: int, body: OwnItem):
 @app.put("/api/items/{item_id}")
 def edit_item(item_id: int, body: ItemEdit):
     with db.connect() as con:
-        data = json.loads(_item_row(con, item_id)["data"])
+        row = _item_row(con, item_id)
+        _not_in_exam(con, row["set_id"])
+        data = json.loads(row["data"])
         _check_item(data["type"], body)
         data.update(body.model_dump())
         data["notes"] = []  # 교사가 확인하고 고친 문항이다.
         data["edited"] = True
         con.execute("UPDATE item SET data=? WHERE id=?", (db.dumps(data), item_id))
+        exam.regrade(con, row["set_id"], {**data, "id": item_id})
     return {"ok": True}
 
 
@@ -429,6 +443,7 @@ def confirm_item(item_id: int):
 def regenerate_item(item_id: int):
     with db.connect() as con:
         row = _item_row(con, item_id)
+        _not_in_exam(con, row["set_id"])
         old = json.loads(row["data"])
         lesson, pages, _ = _material(con, row["set_id"])
         previous = db.items(con, row["set_id"])
@@ -437,20 +452,16 @@ def regenerate_item(item_id: int):
     item = generate.make_item(Index(pages), lesson, slot, previous)
     with db.connect() as con:
         _item_row(con, item_id)
+        _not_in_exam(con, row["set_id"])
         con.execute("UPDATE item SET data=? WHERE id=?", (db.dumps(item), item_id))
-        # 문항이 바뀌면 예전 채점 기록은 맞지 않는다.
-        res = con.execute("SELECT data FROM result WHERE set_id=?", (row["set_id"],)).fetchone()
-        if res:
-            data = json.loads(res["data"])
-            for student in data["students"]:
-                student["marks"].pop(str(item_id), None)
-            con.execute("UPDATE result SET data=? WHERE set_id=?", (db.dumps(data), row["set_id"]))
+        exam.drop_item(con, row["set_id"], item_id)
     return {"ok": True}
 
 
 @app.delete("/api/items/{item_id}")
 def delete_item(item_id: int):
     with db.connect() as con:
+        _not_in_exam(con, _item_row(con, item_id)["set_id"])
         con.execute("DELETE FROM item WHERE id=?", (item_id,))
     return {"ok": True}
 
@@ -462,6 +473,7 @@ class Order(BaseModel):
 @app.put("/api/sets/{set_id}/order")
 def reorder(set_id: int, body: Order):
     with db.connect() as con:
+        _not_in_exam(con, set_id)
         if sorted(body.ids) != sorted(it["id"] for it in db.items(con, set_id)):
             raise HTTPException(409, "문항 목록이 바뀌었습니다. 새로고침해 주세요.")
         con.executemany("UPDATE item SET pos=? WHERE id=?", [(pos, i) for pos, i in enumerate(body.ids)])
@@ -472,7 +484,7 @@ def reorder(set_id: int, body: Order):
 
 class Student(BaseModel):
     name: str = Field(min_length=1, max_length=40)
-    marks: dict[str, Literal[0, 1]] = Field(default_factory=dict)
+    marks: dict[str, Annotated[float, Field(ge=0, le=1)]] = Field(default_factory=dict)
 
 
 class Cut(BaseModel):
@@ -493,6 +505,64 @@ def save_result(set_id: int, body: Result):
         _need(con.execute("SELECT id FROM qset WHERE id=?", (set_id,)).fetchone(), "평가지")
         con.execute("INSERT INTO result(set_id, data) VALUES(?,?) "
                     "ON CONFLICT(set_id) DO UPDATE SET data=excluded.data", (set_id, db.dumps(body.model_dump())))
+    return {"ok": True}
+
+
+# ── 컴퓨터 시험 ─────────────────────────────────────────
+
+class ExamOpen(BaseModel):
+    room: str = Field(max_length=40)
+    minutes: int = Field(0, ge=0, le=300)  # 0 이면 시간 제한이 없다.
+    show: bool = True  # 시험이 끝나면 학생에게 정답과 해설을 보인다.
+
+
+@app.post("/api/sets/{set_id}/exam")
+def start_exam(set_id: int, body: ExamOpen):
+    with db.connect() as con:
+        qset = _need(con.execute("SELECT * FROM qset WHERE id=?", (set_id,)).fetchone(), "평가지")
+        if qset["status"] == "running" or not db.items(con, set_id):
+            raise HTTPException(409, "문항을 다 만든 뒤에 시험을 열어 주세요.")
+        if not exam.people(con, body.room):
+            raise HTTPException(422, "시험을 볼 반을 골라 주세요.")
+    try:
+        exam.serve()
+    except exam.ServeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    with db.connect() as con:
+        exam.open_exam(con, set_id, body.room, body.minutes, body.show)
+    return {"ok": True}
+
+
+@app.post("/api/sets/{set_id}/exam/begin")
+def begin_exam(set_id: int):
+    """준비 화면에서 기다리는 학생들을 한꺼번에 시험 화면으로 넘긴다."""
+    with db.connect() as con:
+        exam.begin(con, set_id)
+    return {"ok": True}
+
+
+class MoreTime(BaseModel):
+    minutes: int = Field(5, ge=1, le=60)
+
+
+@app.post("/api/sets/{set_id}/exam/more")
+def more_time(set_id: int, body: MoreTime):
+    with db.connect() as con:
+        exam.more_time(con, set_id, body.minutes)
+    return {"ok": True}
+
+
+@app.post("/api/sets/{set_id}/exam/close")
+def end_exam(set_id: int):
+    with db.connect() as con:
+        exam.close_exam(con, set_id)
+    return {"ok": True}
+
+
+@app.delete("/api/sets/{set_id}/exam/entry")
+def reset_entry(set_id: int, name: str):
+    with db.connect() as con:
+        exam.forget(con, set_id, name)
     return {"ok": True}
 
 
@@ -529,6 +599,31 @@ def save_roster(body: Roster):
     return {"ok": True}
 
 
+@app.get("/api/rosters/codes")
+def roster_codes(name: str):
+    with db.connect() as con:
+        return {"room": name, "school": db.settings(con)["school"], "people": _need(exam.people(con, name), "반 명단")}
+
+
+@app.post("/api/rosters/codes")
+def renew_codes(name: str):
+    """개인 코드가 새어 나갔을 때 반 전체의 코드를 새로 만든다."""
+    with db.connect() as con:
+        _need(exam.people(con, name, renew=True), "반 명단")
+    return {"ok": True}
+
+
+@app.get("/api/rosters/codes.pdf")
+def download_codes(request: Request, name: str):
+    with db.connect() as con:
+        _need(exam.people(con, name), "반 명단")
+    try:
+        data = pdf.render(f"http://127.0.0.1:{request.scope['server'][1]}/print?{urlencode({'view': 'codes', 'room': name})}")
+    except pdf.PdfError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return Response(data, media_type="application/pdf", headers=_attachment(f"{name} 개인 코드", ".pdf"))
+
+
 @app.delete("/api/rosters")
 def delete_roster(name: str):
     with db.connect() as con:
@@ -543,7 +638,8 @@ def create_plan(set_id: int, level: Level):
         lesson, pages, _ = _material(con, set_id)
     if not qset["items"]:
         raise HTTPException(422, "문항이 있어야 지도안을 만들 수 있습니다.")
-    plan = generate.make_plan(Index(pages), lesson, qset["items"], level, qset["result"])
+    plan = generate.make_plan(Index(pages), lesson, qset["items"], level, qset["result"],
+                              exam.common_wrong(qset))
     with db.connect() as con:
         _need(con.execute("SELECT id FROM qset WHERE id=?", (set_id,)).fetchone(), "평가지")
         con.execute("INSERT INTO plan(set_id, level, data) VALUES(?,?,?) "

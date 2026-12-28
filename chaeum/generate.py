@@ -515,6 +515,39 @@ def _untaught(item: dict, lesson: dict) -> str:
     return "배우지 않아도 풀릴 수 있는 문항입니다." if got["verdict"] == "배우지 않아도 풀림" else ""
 
 
+def _again(index: Index, item: dict, previous: list[dict]) -> str:
+    """앞 문항과 같은 지식을 되묻는지 본다. 말을 바꾸거나 뒤집어 물으면 글자 비교로는 알 수 없어 가장 비슷한 문항과 견준다."""
+    written = [it for it in previous if item["type"] == it["type"] == "short"]
+    if any(same_answer(item["answer"], it["answer"]) and not numbers(it["answer"]) for it in written):
+        return "앞의 문항과 정답이 같습니다."
+    # 답이 수인 문항은 값을 바꾼 연습 문제일 수 있어 견주지 않는다.
+    others = [] if numbers(_said(item)[len(item["question"]):]) else previous
+    close = max(others, key=lambda it: index.near(_said(item), _said(it)), default=None)
+    if not close or index.near(_said(item), _said(close)) < 0.1:
+        return ""
+    def line(it: dict) -> str:
+        return f"{it['question']}\n정답: {it['choices'][it['answer']] if it['choices'] else it['answer']}"
+    got = llm.chat_json(SYSTEM, f"[문항 가]\n{line(close)}\n\n[문항 나]\n{line(item)}\n\n"
+                        "first 와 second 에 문항 가와 나를 맞히려면 알아야 하는 사실을 각각 한 문장으로 쓴다. 그다음 둘을 견준다. "
+                        "표현을 바꾸거나 옳고 그름을 뒤집었을 뿐 같은 사실이면 '같은 사실'이다. 주제가 같아도 알아야 하는 사실이 다르면 '다른 사실'이다.",
+                        _obj(first=STR, second=STR, verdict={"type": "string", "enum": ["같은 사실", "다른 사실"]}), temperature=0)
+    return "앞의 문항과 같은 내용을 묻습니다." if got["verdict"] == "같은 사실" else ""
+
+
+def _goal(item: dict, lesson: dict, wanted: str) -> str:
+    """다 만든 문항이 실제로 재는 학습목표. 목표별 정답률이 어긋나지 않게 배정한 목표와 다르면 바꾸어 단다."""
+    goals = lesson.get("objectives") or []
+    if wanted not in goals or len(goals) < 2:
+        return wanted
+    answer = item["choices"][item["answer"]] if item["choices"] else item["answer"]
+    listed = "\n".join(f"{i}. {g}" for i, g in enumerate(goals, 1))
+    got = llm.chat_json(SYSTEM, f"[학습목표]\n{listed}\n\n[문항] {item['question']}\n[정답] {answer}\n\n"
+                        "이 문항을 맞히면 어느 학습목표를 이루었다고 볼 수 있는가? asks 에 문항이 묻는 지식을 짧게 쓰고, "
+                        "goal 에 그 지식과 가장 가까운 학습목표의 번호를 쓴다. 어느 것과도 관계없으면 0을 쓴다.",
+                        _obj(asks=STR, goal={"type": "integer", "minimum": 0, "maximum": len(goals)}), temperature=0)
+    return goals[got["goal"] - 1] if 1 <= got["goal"] <= len(goals) else wanted
+
+
 def _review(item: dict, source: str) -> str:
     """해설에 자료와 어긋나는 서술이 있는지 본다."""
     answer = item["choices"][item["answer"]] if item["choices"] else item["answer"]
@@ -639,7 +672,9 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
             if attempt < 3:
                 continue  # 어차피 버릴 문항이므로 다시 풀기와 확인을 하지 않는다.
             notes.append(last_error)
-        for check in (lambda: _judge(item, source) if form != "basic" else _solve(kind, item, source) if kind != "essay" else "",
+        rest = [it for it in previous if it.get("id") is None or it.get("id") != slot.get("replaces")]
+        for check in (lambda: _again(index, {**item, "type": kind}, rest),
+                      lambda: _judge(item, source) if form != "basic" else _solve(kind, item, source) if kind != "essay" else "",
                       lambda: _logic({**item, "type": kind}, source) if form == "basic" else "",
                       lambda: _enough(item) if form == "basic" and kind != "essay" else "",
                       lambda: _untaught(item, lesson),
@@ -666,6 +701,7 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
         if last_error.startswith("문항에 적힌 내용만으로는"):
             last_error += " → 빠진 값과 규칙을 자료에서 찾아 question 앞부분에 모두 적는다."
     if best:
+        best["objective"] = _goal(best, lesson, slot["objective"])
         doubt = _doubt(best, lesson)  # 자료가 그런 것이라 다시 만들지 않고 알리기만 한다.
         if doubt:
             best["notes"].append(doubt)
@@ -706,11 +742,11 @@ def analyze(lesson: dict, pages: list[dict]) -> dict:
 
 
 def wrong_rates(result: dict) -> dict[int, float]:
-    """문항별 오답률. 채점하지 않은 칸은 세지 않는다."""
-    tally: dict[int, list[int]] = {}
+    """문항별 오답률. 채점하지 않은 칸은 세지 않는다. 서술형의 부분 점수는 0과 1 사이의 값이다."""
+    tally: dict[int, list[float]] = {}
     for student in result.get("students", []):
         for item_id, mark in student.get("marks", {}).items():
-            if mark in (0, 1):
+            if mark is not None:
                 tally.setdefault(int(item_id), []).append(mark)
     return {k: 1 - sum(v) / len(v) for k, v in tally.items()}
 
@@ -854,7 +890,7 @@ def _proofread(plan: dict, source: str) -> None:
                         other[k] = re.sub(rf"(?<![\d,.]){re.escape(a)}(?![\d]|[,.]\d)", b, other[k])
 
 
-def make_plan(index: Index, lesson: dict, items: list[dict], level: str, result: dict) -> dict:
+def make_plan(index: Index, lesson: dict, items: list[dict], level: str, result: dict, chosen: dict[int, str] | None = None) -> dict:
     schema = _obj(
         diagnosis=STR,
         focus=_arr(_obj(concept=STR, explanation=STR), 2, 3),
@@ -867,7 +903,8 @@ def make_plan(index: Index, lesson: dict, items: list[dict], level: str, result:
     for it in ranked:
         rate = f" (오답률 {rates[it['id']]:.0%})" if it["id"] in rates else ""
         reasons = " / ".join(m["reason"] for m in it["misconceptions"][:2])
-        lines.append(f"- {it['question']}{rate}\n  예상 오해: {reasons}")
+        lines.append(f"- {it['question']}{rate}\n  예상 오해: {reasons}"
+                     + (f"\n  학생들이 실제로 쓴 오답: {chosen[it['id']]}" if chosen and it["id"] in chosen else ""))
     query = " ".join(dict.fromkeys(it["objective"] for it in ranked))
     chunks = index.search(query, 4)
     source = _source_text(index, chunks)
