@@ -38,7 +38,7 @@ const about = (l) => [l.grade, l.subject, l.unit].filter(Boolean).join(" ");
 const SCHOOLS = { 초등학교: 6, 중학교: 3, 고등학교: 3, 대학교: 6, 대학원: 0 };
 function gradeField(value) {
   const [, school = "", year = ""] = value.match(/^(?:(초등학교|중학교|고등학교|대학교|대학원)\s*)?(?:([1-6])(?:학년)?)?$/) ?? [];
-  const own = value && !school && !year;
+  const own = value && !school;
   return `<div class="grade" data-year="${year}"><label class="field"><span>학교급</span><select data-k="school"><option value="">고르지 않음</option>${Object.keys(SCHOOLS).map((n) =>
       `<option ${n === school ? "selected" : ""}>${n}</option>`).join("")}<option value="own" ${own ? "selected" : ""}>직접 입력</option></select></label>
     <label class="field" data-k="year-box"><span>학년</span><select data-k="year"></select></label>
@@ -294,15 +294,17 @@ function drawSource() {
     if (!readGoals().length) return toast("학습목표를 하나 이상 적어 주세요.", true);
     if (form.from > form.to) return toast("출제 범위의 시작이 끝보다 뒤에 있습니다.", true);
     if (total < 1 || total > 30) return toast("문항은 1개에서 30개까지 만들 수 있습니다.", true);
+    const at = lesson.id;
     await saveGoals();
     await work("make", async () => {
       const { choice, ox, short, essay } = form;
-      const { id } = await api(`/lessons/${lesson.id}/sets`, "POST", { counts: { choice, ox, short, essay }, mix: MIXES[form.mix][1], variety: form.variety, title: form.title,
+      const { id } = await api(`/lessons/${at}/sets`, "POST", { counts: { choice, ox, short, essay }, mix: MIXES[form.mix][1], variety: form.variety, title: form.title,
         ...(form.from ? { scope: [form.from, form.to] } : {}) });
+      if (route.id !== at) return toast("문항을 만들고 있습니다. 수업 목록에서 다시 열 수 있습니다.");
       form.title = "";
       selected = editing = null;
-      go(lesson.id, "quiz", id);
-    }, () => { if (route.tab === "source") drawSource(); });
+      go(at, "quiz", id);
+    }, () => { if (route.id === at && lesson && route.tab === "source") drawSource(); });
   });
 }
 function showConcept(i, scroll = true) {
@@ -414,7 +416,7 @@ function poll() {
       if (mine !== token) return;
       if (before !== set.done + set.status) {
         if (route.tab === "quiz" && editing === null) drawQuiz();
-        else if (set.status !== "running") draw();
+        else if (set.status !== "running" && !(route.tab === "source" && document.activeElement?.matches("input, textarea"))) draw(); // 쓰던 학습목표를 지우지 않는다.
       }
     } catch (e) { if (mine === token) toast(e.message, true); }
     if (mine === token) poll();
@@ -430,11 +432,22 @@ function readEdit(el, it) {
     answer: it.type === "choice" ? Number(picked) : it.type === "ox" ? picked : value("answer"),
     accepted: value("accepted").split(",").map((s) => s.trim()).filter(Boolean),
     rubric: $$(".rub", el).map((r) => ({ criterion: r.children[0].value.trim(), points: parseInt(r.children[1].value) || 0 })).filter((r) => r.criterion),
-    misconceptions: $$(".mis", el).map((r) => ({ answer: r.children[0].readOnly ? r.children[0].dataset.key : r.children[0].value.trim(), reason: r.children[1].value.trim() })).filter((m) => m.answer && m.reason),
+    misconceptions: $$(".mis", el).map((r) => ({ answer: r.children[0].readOnly ? r.children[0].dataset.key : r.children[0].value.trim(), reason: r.children[1].value.trim() }))
+      .filter((m) => m.answer && m.reason && m.answer !== (it.type === "choice" ? String(+picked + 1) : it.type === "ox" ? picked : null)), // 정답을 바꾸면 그 답은 오답이 아니다.
   };
 }
 
 // ── 결과 ──
+// 번호 없이 이름이 같은 학생은 (2), (3)을 붙여 구분한다.
+function apart(names) {
+  const seen = new Set();
+  return names.map((n) => {
+    let name = n;
+    for (let k = 2; seen.has(name); k += 1) name = `${n} (${k})`;
+    seen.add(name);
+    return name;
+  });
+}
 let rosters = [], draft = { names: "", room: "" }; // 저장한 반 명단과 아직 넣지 않은 입력
 const loadRosters = async () => { rosters = await api("/rosters").catch(() => rosters); }; // 명단을 못 읽어도 채점표는 보여야 한다.
 function addStudents(names) {
@@ -453,14 +466,26 @@ const readRoster = (file) => work("roster", async () => {
   draft = { names: out.students.join("\n"), room: out.name };
   toast(`${out.students.length}명을 찾았습니다. 명단을 확인하고 넣어 주세요.`);
 }, () => { if (route.tab === "result" && set) drawResult(); });
-let saveTimer = 0, pendingSave = null;
+let saveTimer = 0, pendingSave = null, saving = Promise.resolve(), edits = 0; // edits 는 채점을 바꾼 횟수
 function saveResult() {
+  edits += 1;
+  pendingSave = { path: `/sets/${set.id}/result`, data: set.result };
   clearTimeout(saveTimer);
-  const id = set.id, data = set.result;
-  pendingSave = guard(async () => { pendingSave = null; await api(`/sets/${id}/result`, "PUT", data); });
-  saveTimer = setTimeout(() => pendingSave?.(), 500);
+  saveTimer = setTimeout(flush, 500);
 }
-const flush = async () => { clearTimeout(saveTimer); await pendingSave?.(); };
+// 저장은 차례로 한다. 연결이 끊겨 실패하면 잠시 뒤 다시 보낸다.
+function flush() {
+  clearTimeout(saveTimer);
+  const job = pendingSave;
+  pendingSave = null;
+  if (job) saving = saving.then(() => api(job.path, "PUT", job.data)).catch((e) => {
+    toast(e.message, true);
+    if (e.status && e.status < 500 || pendingSave) return;
+    pendingSave = job;
+    saveTimer = setTimeout(flush, 3000);
+  });
+  return saving;
+}
 // 채점을 시작한 학생 가운데 이 문항만 아직인 학생이 있으면 정답률이 바뀔 수 있다.
 const pending = (it) => set.result.students.some((s) => set.items.some((x) => typeof s.marks[x.id] === "number") && typeof s.marks[it.id] !== "number");
 function rate(it) {
@@ -478,7 +503,7 @@ function goalRates() {
   if (rows.length < 2) return "";
   return `<section class="card stack"><h2>학습목표별 정답률</h2><ul class="rates">${rows.map((r) => `<li><span>${esc(r.name)} <small class="muted num">${r.no.join(", ")}번</small></span><i aria-hidden="true"><i style="width:${r.late ? 0 : r.rate}%"></i></i>${r.late ? '<span class="muted">채점 중</span>' : `<b class="num">${r.rate}%</b>`}</li>`).join("")}</ul></section>`;
 }
-// 컴퓨터 시험. 학생은 시험 코드와 이름으로 들어온다.
+// 컴퓨터 시험. 학생은 시험 코드와 개인 코드로 들어온다.
 const said = (it, v) => it.type === "choice" ? `${+v + 1}번 ${it.choices[+v] ?? ""}` : v;
 let examForm = { room: "", minutes: 20, show: true };
 function examCard() {
@@ -490,7 +515,7 @@ function examCard() {
   if (!e && !rosters.length) return `<section class="card stack"><div><h2>컴퓨터 시험</h2><p class="muted">아래에서 출석부를 불러와 반 이름으로 저장하면 학생마다 개인 코드가 생깁니다.</p></div></section>`;
   if (!e) return `<section class="card stack"><div><h2>컴퓨터 시험</h2><p class="muted">개인 코드를 미리 나누어 주고, 시험을 열어 시험 코드를 알려 주세요. 시험 시간이 0분이면 제한이 없습니다.</p></div>${setup("시험 열기")}</section>`;
   const sent = e.entries.filter((x) => x.submitted).length, wait = e.open && !e.begun, doing = e.entries.length - sent;
-  const all = rosters.find((r) => r.name === e.room)?.students ?? [], missing = e.open ? all.filter((n) => !e.entries.some((x) => x.name === n)) : [];
+  const missing = e.open ? e.expected.filter((n) => !e.entries.some((x) => x.name === n)) : [];
   const state = (x) => x.submitted ? `${x.submitted.slice(11, 16)} 제출` : wait ? "준비 완료" : `${Object.values(x.answers).filter((a) => a.trim()).length} / ${set.items.length} 푸는 중`;
   const sum = [e.open && (wait ? `준비 완료 ${doing}명` : `푸는 중 ${doing}명`), !wait || sent ? `제출 ${sent}명` : "", missing.length ? `안 들어옴 ${missing.length}명` : ""].filter(Boolean).join(", ");
   const people = e.entries.length || missing.length ? `<details class="people" ${examOpenList ? "open" : ""}><summary>${sum}</summary><ul>${inOrder(e.entries).map((x) => `<li><b>${esc(x.name)}</b><span class="num ${x.submitted || wait ? "yes" : "muted"}">${state(x)}</span><button type="button" class="text" data-act="exam-reset" data-i="${e.entries.indexOf(x)}">${wait && !x.submitted ? "내보내기" : "다시 보게 하기"}</button></li>`).join("")}${missing.map((n) => `<li><b>${esc(n)}</b><span class="muted">안 들어옴</span><i></i></li>`).join("")}</ul></details>` : "";
@@ -547,8 +572,10 @@ function watchExam() {
   const mine = token;
   examTimer = setTimeout(async () => {
     try {
-      const id = set.id, next = await api(`/sets/${id}`);
-      if (mine === token && set?.id === id && takeExam(next)) {
+      const id = set.id;
+      await flush();
+      const at = edits, next = await api(`/sets/${id}`);
+      if (mine === token && set?.id === id && at === edits && takeExam(next)) { // 그사이 채점을 바꾸었으면 다음에 다시 가져온다.
         if (!main.contains(document.activeElement) || !document.activeElement.matches("input, textarea, select, .mark, .checks button")) drawResult();
         else drawExam();
       }
@@ -559,8 +586,9 @@ function watchExam() {
 // 입력하는 중에는 시험 칸만 새로 그린다.
 function drawExam() {
   const box = $("#exam-area");
-  if (box && !box.contains(document.activeElement)) box.innerHTML = examCard();
+  if (box && !box.contains(document.activeElement)) { box.innerHTML = examCard(); wirePeople(); }
 }
+function wirePeople() { if ($(".people")) $(".people").ontoggle = (e) => { examOpenList = e.target.open; }; }
 function takeExam(next) {
   const before = JSON.stringify(set.exam);
   set.exam = next.exam;
@@ -597,17 +625,27 @@ function drawResult() {
       <label class="field"><span>반 이름 <small>선택</small></span><input type="text" name="room" maxlength="40" value="${esc(draft.room)}" placeholder="예: 2학년 3반"></label>
       <div class="end"><button class="btn ${draft.names || !students.length ? "primary" : ""}">학생 넣기</button></div></form></div>`);
   if ($(".scroll")) $(".scroll").scrollLeft = left;
-  if ($(".people")) $(".people").ontoggle = (e) => { examOpenList = e.target.open; };
+  wirePeople();
   const box = $("#add"), { names: area, room } = box.elements;
   $("input[type=file]", box).onchange = (e) => { if (e.target.files[0]) readRoster(e.target.files[0]); };
   box.oninput = () => { draft = { names: area.value, room: room.value }; };
   box.onsubmit = guard(async (e) => {
     e.preventDefault();
-    const names = area.value.split("\n").map((n) => n.replace(/\s+/g, " ").trim().slice(0, 40)).filter(Boolean), title = room.value.trim();
+    const names = apart(area.value.split("\n").map((n) => n.replace(/\s+/g, " ").trim().slice(0, 40)).filter(Boolean)), title = room.value.trim();
     if (!names.length) return toast("이름이나 번호를 적어 주세요.", true);
+    // 저장한 반 이름을 다시 쓰면 기존 학생과 개인 코드가 사라질 수 있어 어떻게 할지 묻는다.
+    const old = rosters.find((r) => r.name === title)?.students ?? [], gone = old.filter((n) => !names.includes(n));
+    let list = names;
+    if (gone.length) {
+      const how = await openBox(`<form method="dialog"><h2>이미 있는 반</h2><p>'${esc(title)}' 명단에 학생 ${old.length}명이 있습니다. 새 명단으로 바꾸면 여기에 없는 ${gone.length}명은 빠지고 개인 코드도 쓸 수 없습니다.</p>
+        <div class="row"><button class="btn" value="">취소</button><button class="btn" value="swap">새 명단으로 바꾸기</button><button class="btn primary" value="add">기존 명단에 추가</button></div></form>`);
+      if (!how) return;
+      if (how === "add") list = [...new Set([...old, ...names])];
+    }
+    if (list.length > 200) return toast("한 반에는 200명까지 넣을 수 있습니다.", true);
     if (!addStudents(names)) return;
     draft = { names: "", room: "" };
-    if (title) { await api("/rosters", "PUT", { name: title, students: [...new Set(names)] }); await loadRosters(); }
+    if (title) { await api("/rosters", "PUT", { name: title, students: list }); await loadRosters(); }
     if (route.tab === "result" && set) drawResult();
   });
   for (const k of ["high", "mid"]) if ($("#" + k)) $("#" + k).onchange = () => {
@@ -671,12 +709,11 @@ const acts = {
       <p>${clock ? "남은 시간" : "시험 시간"}</p><b class="num ${clock ? "exam-left" : ""}">${clock ? examLeft() : e.minutes ? `${e.minutes}분` : "제한 없음"}</b><button class="btn">닫기</button></form>`);
   },
   "exam-begin": async () => {
-    const come = set.exam.entries.filter((e) => !e.submitted).length, all = rosters.find((r) => r.name === set.exam.room)?.students.length ?? come;
-    const late = all - set.exam.entries.length;
+    const come = set.exam.entries.filter((e) => !e.submitted).length, late = set.exam.expected.filter((n) => !set.exam.entries.some((e) => e.name === n)).length;
     if ((!come || late > 0) && await openBox(`<form method="dialog"><h2>시험 시작</h2><p>${come ? `아직 들어오지 않은 학생이 ${late}명 있습니다.` : "준비한 학생이 없습니다."} 지금 시작할까요?</p><div class="row"><button class="btn" value="">기다리기</button><button class="btn primary" value="yes">시작</button></div></form>`) !== "yes") return;
     await examWork(() => api(`/sets/${set.id}/exam/begin`, "POST"));
   },
-  "exam-more": async () => { await examWork(() => api(`/sets/${set.id}/exam/more`, "POST", { minutes: 5 })); toast("시험 시간을 5분 늘렸습니다."); },
+  "exam-more": async () => { await examWork(() => api(`/sets/${set.id}/exam/more`, "POST", { minutes: 5 }).then(() => toast("시험 시간을 5분 늘렸습니다."))); },
   "exam-close": async () => {
     if (!set.exam.begun) return examWork(() => api(`/sets/${set.id}/exam/close`, "POST"));
     const still = set.exam.entries.filter((e) => !e.submitted).length;
@@ -689,6 +726,7 @@ const acts = {
     if ((set.exam.begun || submitted) && !await confirmBox("다시 보게 하기", `${name} 학생의 답안과 점수를 지웁니다. 학생은 코드로 다시 들어와 처음부터 풉니다.`, "지우기")) return;
     await flush();
     await api(`/sets/${set.id}/exam/entry?name=${encodeURIComponent(name)}`, "DELETE");
+    edits += 1;
     const mine = set.result.students.find((s) => s.name === name);
     if (mine) mine.marks = {};
     takeExam(await api(`/sets/${set.id}`));
@@ -859,6 +897,7 @@ const acts = {
     if (set.exam?.entries.some((e) => e.name === name)) {
       await flush();
       await api(`/sets/${set.id}/exam/entry?name=${encodeURIComponent(name)}`, "DELETE");
+      edits += 1;
       set.exam.entries = set.exam.entries.filter((e) => e.name !== name);
     }
     drawResult();
@@ -932,10 +971,14 @@ main.addEventListener("submit", guard(async (e) => {
   }
   if (!e.target.matches(".edit")) return;
   e.preventDefault();
-  const it = set.items.find((x) => x.id === editing);
-  await flush();
-  if (draftItem) await api(`/sets/${set.id}/items/own`, "POST", { type: draftItem.type, difficulty: draftItem.difficulty, form: draftItem.form, objective: draftItem.objective, ...readEdit(e.target, draftItem) });
-  else await api(`/items/${it.id}`, "PUT", readEdit(e.target, it));
+  const it = set.items.find((x) => x.id === editing), send = e.submitter ?? $("button.primary", e.target);
+  if (send.disabled) return; // 두 번 눌러도 한 번만 저장한다.
+  send.disabled = true;
+  try {
+    await flush();
+    if (draftItem) await api(`/sets/${set.id}/items/own`, "POST", { type: draftItem.type, difficulty: draftItem.difficulty, form: draftItem.form, objective: draftItem.objective, ...readEdit(e.target, draftItem) });
+    else await api(`/items/${it.id}`, "PUT", readEdit(e.target, it));
+  } catch (err) { send.disabled = false; throw err; }
   editing = draftItem = null;
   await reload(!!set.exam); drawQuiz(); // 정답을 고치면 서버가 시험 답안을 다시 채점한다.
   toast("저장했습니다.");
@@ -945,7 +988,9 @@ main.addEventListener("change", (e) => {
     const { room, minutes, show } = e.target.form.elements;
     examForm = { room: room.value, minutes: +minutes.value || 0, show: show.checked };
   } if (e.target.id === "pick") go(lesson.id, route.tab, e.target.value); });
-addEventListener("pagehide", () => { if (pendingSave) pendingSave(); });
+addEventListener("pagehide", () => {
+  if (pendingSave) fetch("/api" + pendingSave.path, { method: "PUT", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify(pendingSave.data) }).catch(() => {});
+});
 
 // ── 이동 ──
 document.addEventListener("change", (e) => {
@@ -963,7 +1008,7 @@ const navigate = guard(async () => {
   const [id, tab, setId] = location.hash.replace(/^#\/?/, "").split("/");
   const old = route;
   route = { settings: id === "settings", id: +id || null, tab: TABS.some(([k]) => k === tab) ? tab : "source" };
-  if (old.id !== route.id) { conceptOn = null; form.from = form.to = 0; }
+  if (old.id !== route.id) { conceptOn = null; form.from = form.to = 0; form.title = ""; }
   editing = draftItem = null;
   drawSide().catch((e) => toast(e.message, true));
   $("#settings-link").toggleAttribute("aria-current", route.settings);

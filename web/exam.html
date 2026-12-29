@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>시험 - 채움</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<link rel="stylesheet" media="print" onload="this.media='all'" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
 <style>
 :root { color-scheme: light; --ink: #1b2621; --soft: #5b6861; --line: #e2e8e4; --edge: #cbd5cf; --pine: #0f5b41; --mint: #e9f4ee; --pen: #c2352b;
   font: 16px/1.65 "Pretendard Variable", Pretendard, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
@@ -72,7 +72,6 @@ main.paper { display: grid; gap: 16px; min-width: 0; }
 .picks label:has(:focus-visible) { outline: 3px solid #4aa57d; outline-offset: 2px; }
 .picks span { white-space: pre-wrap; }
 .write { margin-top: 14px; } textarea { min-height: 130px; line-height: 1.6; resize: vertical; }
-.end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .mine .part { color: #8a5a00; font-weight: 700; } .wait { max-width: 1180px; margin: 0 auto; padding: 18px 18px 0; font-weight: 600; }
 div.mine { margin-top: 12px; display: grid; gap: 5px; } .mine .yes { color: var(--pine); font-weight: 700; } .mine .no { color: var(--pen); font-weight: 700; }
 .mine p { white-space: pre-wrap; }
@@ -85,7 +84,6 @@ dialog::backdrop { background: #1b262159; } dialog .row { display: flex; justify
   .sheet .foot { grid-template-columns: 1fr 1fr; padding: 10px 14px 12px; } .sheet .foot .muted, .sheet .foot .bad { display: none; } .sheet .foot .bad { display: block; grid-column: 1 / -1; }
   #fold { display: block; } .sheet:not(.show) > h2, .sheet:not(.show) > ol { display: none; }
   .marks .foot { display: none; } .marks { position: static; max-height: none; border-radius: 14px; border-width: 1px; order: -1; box-shadow: none; } .marks:not(.show) > h2 { display: flex; } .marks:not(.show) > ol { display: grid; grid-template-columns: 1fr 1fr; }
-  .door .end { display: none; }
   #note { bottom: 92px; }
 }
 @media (max-width: 480px) { .item { padding: 17px 14px 18px 8px; } }
@@ -132,10 +130,11 @@ function ready(body, info) {
   $("#back").onclick = () => door();
   $(".btn.primary", app).onclick = () => attempt(app, async () => { await api("/enter", "POST", { ...body, start: true }); await load(); });
 }
-function stop() { clearInterval(clock); clearInterval(watch); clearTimeout(saveTimer); clock = watch = 0; }
+function stop() { clearInterval(clock); clearInterval(watch); clearTimeout(saveTimer); clock = watch = 0; $("#ask").close(); }
 
-async function load() {
-  paper = await api("/exam");
+const load = async () => show(await api("/exam"));
+function show(next) {
+  paper = next;
   if (paper.submitted) return done();
   if (paper.waiting) return lobby();
   answers = paper.answers; ending = false;
@@ -147,13 +146,14 @@ function lobby() {
   app.innerHTML = `<div class="door">${brand}<div class="card"><div><h1>${esc(paper.title)}</h1><p class="muted">${esc(paper.lesson)}</p></div>
     <dl>${row("반", paper.room)}${row("학생", paper.name)}${row("문항", `${paper.count}개`)}${row("시험 시간", paper.minutes ? `${paper.minutes}분` : "제한 없음")}</dl>
     <p><span class="dot"></span><b>준비되었습니다</b></p><p class="muted" id="wait">선생님이 시작하면 시험 화면으로 자동으로 바뀝니다.</p></div></div>`;
-  watch = setInterval(async () => {
+  const mine = watch = setInterval(async () => {
     try {
       const next = await api("/exam");
-      if (!watch) return;
-      if (!next.waiting) return await load();
+      if (watch !== mine) return; // 늦게 온 답이 이미 시작한 시험을 다시 그리지 않게 한다.
+      if (!next.waiting) return show(next);
       $("#wait").textContent = "선생님이 시작하면 시험 화면으로 자동으로 바뀝니다."; $("#wait").className = "muted";
     } catch (e) {
+      if (watch !== mine) return;
       if (e.status === 401) return door("시험이 취소되었거나 다른 기기에서 들어왔습니다. 코드를 다시 넣어 주세요.");
       if ($("#wait")) { $("#wait").textContent = "연결이 끊겼습니다. 다시 연결하고 있습니다."; $("#wait").className = "bad"; }
     }
@@ -239,7 +239,7 @@ async function save() {
   try {
     const { submitted, left } = await api("/answers", "PUT", { answers });
     if (submitted) return await load();
-    if (left > (end - Date.now()) / 1000 + 20) note("시험 시간이 늘었습니다.");
+    if (typeof left === "number" && left > (end - Date.now()) / 1000 + 20) note("시험 시간이 늘었습니다.");
     if (typeof left === "number") end = Date.now() + left * 1000; // 선생님이 시간을 더 주면 따라 늘어난다.
     if ($("#saved")) { $("#saved").textContent = "저장했습니다."; $("#saved").className = "muted"; }
   } catch (e) {
@@ -249,9 +249,8 @@ async function save() {
   }
 }
 async function submit() {
-  if (ending) return;
+  if (ending || !$("#submit")) return;
   ending = true; stop();
-  $("#ask").close();
   const button = $("#submit");
   button.disabled = true; button.textContent = "제출하는 중";
   try { await api("/submit", "POST", { answers }); dirty = false; await load(); }
@@ -287,11 +286,11 @@ async function refresh() {
   let next;
   try { next = await api("/exam"); } catch (e) { if (e.status === 401) door(e.message); return; } // 잠깐 끊긴 것이면 다음에 다시 묻는다.
   if (!watch || !paper.submitted || JSON.stringify(next) === JSON.stringify(paper)) return;
-  const before = paper.items.length ? ungraded(paper, paper.items) : -1, y = scrollY;
+  const before = paper.items.length ? ungraded(paper, paper.items) : -1, y = scrollY, old = paper.marks;
   paper = next; done(); scrollTo(0, y);
   if (!paper.items.length || before < 0) return;
   const left = ungraded(paper, paper.items);
-  if (!left) note(before ? "채점이 끝났습니다." : "점수가 바뀌었습니다.");
+  if (!left && JSON.stringify(old) !== JSON.stringify(paper.marks)) note(before ? "채점이 끝났습니다." : "점수가 바뀌었습니다.");
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden && paper?.submitted && watch) refresh(); });
 addEventListener("beforeunload", (e) => { if (dirty) e.preventDefault(); });

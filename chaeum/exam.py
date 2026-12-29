@@ -49,6 +49,13 @@ def grade(item: dict, answer: str | None) -> int | None:
     return None
 
 
+def _fits(item: dict, answer: str) -> bool:
+    """객관식과 OX 에서 고를 수 있는 답인가."""
+    if item["type"] == "choice":
+        return answer in {str(i) for i in range(len(item["choices"]))}
+    return item["type"] != "ox" or answer in ("O", "X")
+
+
 def merge(result: dict, items: list[dict], entries: list[dict]) -> dict:
     """제출한 학생을 채점표에 넣는다. 교사가 매긴 점수가 있으면 그대로 둔다."""
     rows = {s["name"]: s for s in result["students"]}
@@ -76,6 +83,8 @@ def common_wrong(qset: dict) -> dict[int, str]:
         i = str(it["id"])
         wrong = Counter(e["answers"].get(i, "").strip() for e in entries if marks.get(e["name"], {}).get(i) == 0)
         del wrong[""]
+        if it["type"] == "choice":  # 시험 뒤에 보기를 줄였으면 없어진 보기를 고른 답이 남아 있다.
+            wrong = Counter({g: n for g, n in wrong.items() if _fits(it, g)})
         top = [(it["choices"][int(g)] if it["type"] == "choice" else g[:30], n) for g, n in wrong.most_common(2)]
         if top:
             out[it["id"]] = ", ".join(f"'{text}' {n}명" for text, n in top)
@@ -98,6 +107,29 @@ def people(con, room: str, renew: bool = False) -> list[dict]:
             if con.execute("INSERT OR IGNORE INTO person(code, room, name) VALUES(?,?,?)", (code, room, name)).rowcount:
                 have[name] = code
     return [{"name": n, "code": have[n]} for n in names]
+
+
+def _labels(con, set_id: int, room: str) -> dict[str, dict[str, str]]:
+    """반마다 채점표에 적을 이름. 같은 시험지를 여러 반이 보면 다른 반의 같은 이름과 섞이지 않게 반 이름을 붙인다."""
+    old = con.execute("SELECT room, names FROM exam WHERE set_id=?", (set_id,)).fetchone()
+    names = json.loads(old["names"] or "{}") if old else {}
+    if old and old["room"] not in names:
+        names[old["room"]] = {p["name"]: p["name"] for p in people(con, old["room"])}
+    taken = {label for r, who in names.items() if r != room for label in who.values()}
+    taken |= {e["name"] for e in entries(con, set_id) if e["room"] != room}
+    mine = names.setdefault(room, {})
+    for p in people(con, room):
+        mine.setdefault(p["name"], f"{p['name']} ({room})" if p["name"] in taken else p["name"])
+    return names
+
+
+def _label(exam, person) -> str:
+    return json.loads(exam["names"] or "{}").get(person["room"], {}).get(person["name"], person["name"])
+
+
+def expected(con, exam) -> list[str]:
+    """이 시험을 볼 반 학생들의 채점표 이름."""
+    return [_label(exam, {**p, "room": exam["room"]}) for p in people(con, exam["room"])]
 
 
 def _entry(row) -> dict:
@@ -139,14 +171,15 @@ def open_exam(con, set_id: int, room: str, minutes: int, show: bool) -> None:
         code = f"{secrets.randbelow(900000) + 100000}"
         if con.execute("SELECT 1 FROM exam WHERE code=?", (code,)).fetchone():
             code = ""
-    con.execute("INSERT INTO exam(set_id, code, open, minutes, show, room, created) VALUES(?,?,1,?,?,?,?) "
+    names = _labels(con, set_id, room)
+    con.execute("INSERT INTO exam(set_id, code, open, minutes, show, room, created, names) VALUES(?,?,1,?,?,?,?,?) "
                 "ON CONFLICT(set_id) DO UPDATE SET begun=CASE WHEN open=1 THEN begun ELSE '' END, "
-                "open=1, minutes=excluded.minutes, show=excluded.show, room=excluded.room",
-                (set_id, code, minutes, int(show), room, db.now()))
+                "open=1, minutes=excluded.minutes, show=excluded.show, room=excluded.room, names=excluded.names",
+                (set_id, code, minutes, int(show), room, db.now(), db.dumps(names)))
     # 결시한 학생도 채점표에서 보이도록 반 학생을 모두 넣는다.
     result = db.full_set(con, set_id)["result"]
     have = {s["name"] for s in result["students"]}
-    result["students"] = (result["students"] + [{"name": p["name"], "marks": {}} for p in people(con, room) if p["name"] not in have])[:200]
+    result["students"] = (result["students"] + [{"name": n, "marks": {}} for n in names[room].values() if n not in have])[:200]
     con.execute("INSERT INTO result(set_id, data) VALUES(?,?) ON CONFLICT(set_id) DO UPDATE SET data=excluded.data", (set_id, db.dumps(result)))
 
 
@@ -154,8 +187,8 @@ def begin(con, set_id: int) -> None:
     con.execute("UPDATE exam SET begun=? WHERE set_id=? AND open=1 AND begun=''", (db.now(), set_id))
 
 
-def more_time(con, set_id: int, minutes: int) -> None:
-    con.execute("UPDATE exam SET minutes=minutes+? WHERE set_id=? AND open=1 AND minutes>0", (minutes, set_id))
+def more_time(con, set_id: int, minutes: int) -> bool:
+    return con.execute("UPDATE exam SET minutes=minutes+? WHERE set_id=? AND open=1 AND minutes>0", (minutes, set_id)).rowcount > 0
 
 
 def close_exam(con, set_id: int) -> None:
@@ -259,7 +292,8 @@ def enter(body: Enter, request: Request, response: Response):
         person = con.execute("SELECT * FROM person WHERE code=?", (re.sub(r"[\s-]", "", body.me).upper(),)).fetchone()
         if not person:
             refuse("개인 코드가 맞지 않습니다.")
-        entry = con.execute("SELECT * FROM entry WHERE set_id=? AND name=?", (exam["set_id"], person["name"])).fetchone()
+        name = _label(exam, person)
+        entry = con.execute("SELECT * FROM entry WHERE set_id=? AND name=?", (exam["set_id"], name)).fetchone()
         if entry and entry["room"] != person["room"] or not entry and person["room"] != exam["room"]:
             refuse("이 시험을 보는 반이 아닙니다. 선생님께 말씀해 주세요.")
         if not entry and not exam["open"]:
@@ -276,7 +310,7 @@ def enter(body: Enter, request: Request, response: Response):
             con.execute("UPDATE entry SET token=? WHERE id=?", (token, entry["id"]))
         else:
             con.execute("INSERT INTO entry(set_id, room, name, token, started) VALUES(?,?,?,?,?)",
-                        (exam["set_id"], person["room"], person["name"], token, db.now()))
+                        (exam["set_id"], person["room"], name, token, db.now()))
     # 새로고침하거나 브라우저를 닫아도 이어서 풀 수 있다.
     response.set_cookie("chaeum_seat", token, max_age=60 * 60 * 24 * 7, httponly=True, samesite="strict")
     return {"ok": True}
@@ -323,8 +357,8 @@ def _write(token: str | None, answers: dict[str, str], submit: bool) -> dict:
             return {"submitted": True}
         if not exam["begun"]:
             raise HTTPException(409, "아직 시작하지 않은 시험입니다.")
-        ids = {str(it["id"]) for it in db.items(con, entry["set_id"])}
-        entry["answers"] = {k: v for k, v in answers.items() if k in ids}
+        items = {str(it["id"]): it for it in db.items(con, entry["set_id"])}
+        entry["answers"] = {k: v for k, v in answers.items() if k in items and _fits(items[k], v)}
         con.execute("UPDATE entry SET answers=? WHERE id=?", (db.dumps(entry["answers"]), entry["id"]))
         if submit:
             _submit(con, entry)

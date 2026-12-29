@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS roster(
   name TEXT PRIMARY KEY, students TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS exam(
   set_id INTEGER PRIMARY KEY REFERENCES qset(id) ON DELETE CASCADE, code TEXT NOT NULL UNIQUE, open INTEGER NOT NULL,
-  minutes INTEGER NOT NULL DEFAULT 0, show INTEGER NOT NULL DEFAULT 1, room TEXT NOT NULL, begun TEXT NOT NULL DEFAULT '', created TEXT NOT NULL);
+  minutes INTEGER NOT NULL DEFAULT 0, show INTEGER NOT NULL DEFAULT 1, room TEXT NOT NULL, begun TEXT NOT NULL DEFAULT '', created TEXT NOT NULL,
+  names TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS person(
   code TEXT PRIMARY KEY, room TEXT NOT NULL REFERENCES roster(name) ON DELETE CASCADE, name TEXT NOT NULL, UNIQUE(room, name));
 CREATE TABLE IF NOT EXISTS entry(
@@ -68,7 +69,7 @@ def init() -> None:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as con:
         con.executescript(SCHEMA)
-        for table, column in (("lesson", "notice"), ("lesson", "unit"), ("qset", "scope"), ("qset", "leaks")):  # 나중에 생긴 칸
+        for table, column in (("lesson", "notice"), ("lesson", "unit"), ("qset", "scope"), ("qset", "leaks"), ("exam", "names")):  # 나중에 생긴 칸
             if column not in [r["name"] for r in con.execute(f"PRAGMA table_info({table})")]:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         # 생성 도중 서버가 꺼진 평가지는 만들어진 문항까지만 남긴다.
@@ -139,6 +140,6 @@ def full_set(con, set_id: int) -> dict | None:
     row = con.execute("SELECT * FROM exam WHERE set_id=?", (set_id,)).fetchone()
     seats = exam.entries(con, set_id) if row else []
     out["result"] = exam.merge(result, out["items"], seats)
-    out["exam"] = {**{k: row[k] for k in ("code", "minutes", "room", "begun")}, "ends": str(exam.deadline(row) or ""), **{k: bool(row[k]) for k in ("open", "show")},
+    out["exam"] = {**{k: row[k] for k in ("code", "minutes", "room", "begun")}, "ends": str(exam.deadline(row) or ""), "expected": exam.expected(con, row), **{k: bool(row[k]) for k in ("open", "show")},
                    "entries": [{k: e[k] for k in ("name", "started", "submitted", "answers")} for e in seats]} if row else None
     return out

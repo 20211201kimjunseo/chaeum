@@ -27,13 +27,18 @@ class Index:
         # 쪽마다 되풀이되는 머리글·바닥글은 근거로 쓰지 않는다.
         repeat = Counter(line for p in pages for line in {_norm(x) for x in p["text"].split("\n")})
         limit = max(3, len(pages) * 0.15)
+        order: dict = {}
+        for p in pages:
+            order.setdefault(p.get("file"), []).append(p["id"])
         self.sentences, ended = [], ""  # ended 는 참고문헌이 시작된 파일. 그 뒤는 묻지 않는다.
         for c in self.chunks:
             file = self.pages[c["page_id"]].get("file")
             body = c["text"] if ended != file or not file else ""
             refs = REFERENCES.search(body)
             if refs and file:
-                body, ended = body[:refs.start()], file
+                body, mine = body[:refs.start()], order[file]
+                if mine.index(c["page_id"]) >= len(mine) // 2:  # 앞쪽에 나온 것은 차례나 한 단원의 참고문헌이다.
+                    ended = file
             self.sentences += [{"page_id": c["page_id"], "text": s, "chunk": c}
                                for s in _sentences(body) if repeat[_norm(s)] < limit]
         # '~을 배웁니다' 같은 수업 안내와, 안내가 대부분인 목차·학습목표 쪽은 물어볼 내용이 아니다.
@@ -132,11 +137,17 @@ def similar(a: str, b: str) -> float:
 
 
 def same_answer(mine: str, answer: str) -> bool:
-    a, b = (re.sub(r"\s+", "", re.sub(r"[−–]", "-", x)).strip(".").lower() for x in (mine, answer))
+    a, b = (re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", re.sub(r"\s+", "", re.sub(r"[−–]", "-", x))).strip(".").lower() for x in (mine, answer))
     if not a or not b:
         return False
     if a == b:
         return True
+    short, long = sorted((a, b), key=len)
+    if re.match(r"[비불무반미]" + re.escape(short), long):  # 대칭과 비대칭, 포화와 불포화는 반대말이다.
+        return False
+    units = [re.sub(r"-?\d+(?:\.\d+)?", "", x) for x in (a, b)]
+    if units[0] != units[1] and all(re.fullmatch(r"[a-zμ℃%°/²³]+", u) for u in units):  # 5km 와 5m
+        return False
     if numbers(a) or numbers(b):
         return numbers(a) == numbers(b) and (a in b or b in a or similar(a, b) >= 0.7)
     return similar(a, b) >= 0.7 or (len(b) > 1 and b in a)

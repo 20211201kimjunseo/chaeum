@@ -2,10 +2,11 @@
 import json
 import re
 import threading
+import traceback
 from contextlib import asynccontextmanager
 from pathlib import PurePath
 from typing import Annotated, Literal
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -35,6 +36,16 @@ async def no_stale_files(request, call_next):
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-cache"
     return response
+
+
+@app.middleware("http")
+async def only_here(request, call_next):
+    """다른 웹사이트가 이 컴퓨터의 채움에 몰래 요청하지 못하게 한다. 교사 화면은 이 컴퓨터에서만 연다."""
+    here = ("localhost", "127.0.0.1")
+    origin = request.headers.get("origin")
+    if request.url.hostname not in here or origin and urlsplit(origin).hostname not in here:
+        return JSONResponse({"detail": "이 컴퓨터에서 localhost 주소로 열어 주세요."}, status_code=403)
+    return await call_next(request)
 
 
 @app.exception_handler(llm.LLMError)
@@ -260,8 +271,9 @@ def _run(set_id: int, lesson: dict, pages: list[dict], slots: list[dict]) -> Non
             status, message = "failed", "모델의 답이 형식에 맞지 않아 문항을 만들지 못했습니다. 다시 시도하거나 생성 방식을 바꿔 주세요."
     except llm.LLMError as exc:
         status, message = "failed", str(exc)
-    except Exception as exc:  # 배경 작업의 오류가 '생성 중'으로 남지 않게 한다.
-        status, message = "failed", f"생성 중 오류가 났습니다: {exc}"
+    except Exception:  # 배경 작업의 오류가 '생성 중'으로 남지 않게 한다. 자세한 내용은 검은 창에 남긴다.
+        traceback.print_exc()
+        status, message = "failed", "문항을 만드는 중 오류가 났습니다. 다시 시도해 주세요."
     with db.connect() as con:
         con.execute("UPDATE qset SET status=?, message=? WHERE id=? AND status='running'", (status, message, set_id))
 
@@ -565,7 +577,7 @@ def reorder(set_id: int, body: Order):
 # ── 결과와 보강 ─────────────────────────────────────────
 
 class Student(BaseModel):
-    name: str = Field(min_length=1, max_length=40)
+    name: str = Field(min_length=1, max_length=90)  # 다른 반에 같은 이름이 있으면 반 이름이 붙는다.
     marks: dict[str, Annotated[float, Field(ge=0, le=1)]] = Field(default_factory=dict)
 
 
@@ -630,7 +642,8 @@ class MoreTime(BaseModel):
 @app.post("/api/sets/{set_id}/exam/more")
 def more_time(set_id: int, body: MoreTime):
     with db.connect() as con:
-        exam.more_time(con, set_id, body.minutes)
+        if not exam.more_time(con, set_id, body.minutes):
+            raise HTTPException(409, "이미 끝났거나 시간 제한이 없는 시험입니다.")
     return {"ok": True}
 
 
@@ -687,10 +700,16 @@ def roster_codes(name: str):
         return {"room": name, "school": db.settings(con)["school"], "people": _need(exam.people(con, name), "반 명단")}
 
 
+def _room_free(con, name: str) -> None:
+    if con.execute("SELECT 1 FROM exam WHERE room=? AND open=1", (name,)).fetchone():
+        raise HTTPException(409, f"'{name}' 학생들이 시험을 보는 중입니다. 시험을 끝낸 뒤에 다시 해 주세요.")
+
+
 @app.post("/api/rosters/codes")
 def renew_codes(name: str):
     """개인 코드가 새어 나갔을 때 반 전체의 코드를 새로 만든다."""
     with db.connect() as con:
+        _room_free(con, name)
         _need(exam.people(con, name, renew=True), "반 명단")
     return {"ok": True}
 
@@ -709,6 +728,7 @@ def download_codes(request: Request, name: str):
 @app.delete("/api/rosters")
 def delete_roster(name: str):
     with db.connect() as con:
+        _room_free(con, name)
         con.execute("DELETE FROM roster WHERE name=?", (name,))
     return {"ok": True}
 

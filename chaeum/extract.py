@@ -10,6 +10,7 @@ from xml.etree import ElementTree
 
 SUPPORTED = (".pdf", ".pptx", ".docx", ".hwpx", ".hwp", ".txt", ".md")
 SECTION_CHARS = 900
+MAX_UNPACKED = 500 * 1024 * 1024
 
 
 class ExtractError(Exception):
@@ -24,7 +25,7 @@ CODE = re.compile(r"[=(){}\[\];]|:\s*$|^\s*(?:return|print|else|try|import|for|i
 
 
 # 기호 글꼴(Wingdings 등)로 찍은 글머리표는 뜻 없는 글자로 나온다. 줄 맨 앞의 한 글자만 바꾼다.
-BULLET = re.compile(r"^(\s*)[\uf020-\uf0ff](?![\ue000-\uf8ff])\s*", re.M)
+BULLET = re.compile(r"^([^\S\n]*)[\uf020-\uf0ff](?![\ue000-\uf8ff])\s*", re.M)
 NEW_ITEM = re.compile(r"[\-•·▪■□◦○●※*▶►§❍❖\[(<①-⑳➀-➓]|\d+\s*[.)]|[가-하A-Za-z][.)]\s|제\s?\d+\s?[조장절]|\d+\s?(?:차시|주차)")
 
 
@@ -259,13 +260,34 @@ def _inline(paragraph):
             yield node
 
 
+def check_size(data: bytes) -> None:
+    """작은 압축 파일이 풀면 아주 커져 컴퓨터를 멈추게 하는 일을 막는다."""
+    if data[:4] == b"PK\x03\x04":
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            if sum(i.file_size for i in zf.infolist()) > MAX_UNPACKED:
+                raise ExtractError("파일의 압축을 풀면 너무 커서 읽을 수 없습니다. 나누어 올려 주세요.")
+
+
+def _docx_row(row) -> str:
+    """합친 칸은 한 번만, 칸 안의 표는 그 자리에 적는다."""
+    from docx.table import Table
+    seen, out = [], []
+    for cell in row.cells:
+        if any(cell._tc is x for x in seen):
+            continue
+        seen.append(cell._tc)
+        out.append("\n".join(x for b in cell.iter_inner_content() for x in
+                             ([_docx_row(r) for r in b.rows] if isinstance(b, Table) else [b.text])))
+    return " | ".join(out)
+
+
 def _docx(data: bytes) -> str:
     from docx import Document
     from docx.table import Table
     lines = []
     for block in Document(io.BytesIO(data)).iter_inner_content():
         if isinstance(block, Table):
-            lines += [" | ".join(cell.text for cell in row.cells) for row in block.rows]
+            lines += [_docx_row(row) for row in block.rows]
         else:
             if any(str(n.tag).endswith("}oMath") for n in block._p.iter()):
                 lines.append("".join(_math(n) if str(n.tag).endswith("}oMath") else "".join(
@@ -273,6 +295,13 @@ def _docx(data: bytes) -> str:
             else:
                 lines.append(block.text)
     return "\n".join(lines)
+
+
+GAPS = {"tab": " ", "nbSpace": " ", "fwSpace": " ", "lineBreak": "\n"}  # 한글이 글 사이에 넣는 빈칸 표시
+
+
+def _hwpx_text(node) -> str:
+    return (node.text or "") + "".join(GAPS.get(c.tag.rsplit("}", 1)[-1], "") + _hwpx_text(c) + (c.tail or "") for c in node)
 
 
 def _hwpx(data: bytes) -> str:
@@ -285,7 +314,7 @@ def _hwpx(data: bytes) -> str:
                 if tag == "p":
                     lines.append("")
                 elif tag in ("t", "script"):  # script 는 수식 편집기의 글
-                    text = "".join(node.itertext())
+                    text = _hwpx_text(node)
                     lines[-1:] = [(lines[-1] if lines else "") + text]
     return "\n".join(lines)
 
@@ -322,7 +351,10 @@ def _hwp(data: bytes) -> str:
         for entry in sorted(sections, key=lambda e: int(e[-1][7:])):
             body = ole.openstream(entry).read()
             if flags & 1:
-                body = zlib.decompress(body, -15)
+                unpack = zlib.decompressobj(-15)
+                body = unpack.decompress(body, MAX_UNPACKED)
+                if unpack.unconsumed_tail:
+                    raise ExtractError("파일의 압축을 풀면 너무 커서 읽을 수 없습니다. 나누어 올려 주세요.")
             i = 0
             while i + 4 <= len(body):
                 head = struct.unpack_from("<I", body, i)[0]
@@ -357,6 +389,7 @@ def extract(name: str, data: bytes) -> tuple[list[dict], str]:
     if ext not in SUPPORTED:
         raise ExtractError(f"지원하지 않는 형식입니다: {name}")
     try:
+        check_size(data)
         if ext in (".pdf", ".pptx"):
             unit = "쪽" if ext == ".pdf" else "슬라이드"
             texts = [clean(t) for t in (_pdf if ext == ".pdf" else _pptx)(data)]

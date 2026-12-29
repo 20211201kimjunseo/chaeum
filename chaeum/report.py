@@ -2,6 +2,7 @@
 import io
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -31,7 +32,7 @@ def level(value: int | None, cut: dict) -> str:
 def _put(sheet, rows: list[list], widths: dict[int, int]) -> None:
     for r, row in enumerate(rows, 1):
         for c, value in enumerate(row, 1):
-            cell = sheet.cell(r, c, value)
+            cell = sheet.cell(r, c, ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value)
             if isinstance(value, str):
                 cell.data_type = "s"  # '='로 시작하는 이름이나 문항이 수식으로 바뀌지 않게 한다.
             cell.alignment = Alignment(horizontal="left" if c in widths and widths[c] > 14 else "center", vertical="top", wrap_text=True)

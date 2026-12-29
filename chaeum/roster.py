@@ -2,10 +2,11 @@
 import csv
 import io
 import re
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import PurePath
 
-from .extract import ExtractError, _docx, _hwp, _hwpx, _plain
+from .extract import ExtractError, _docx, _hwp, _hwpx, _plain, check_size
 
 SUPPORTED = (".xlsx", ".xlsm", ".xls", ".csv", ".txt", ".hwp", ".hwpx", ".docx", ".pdf")
 NAME_HEAD = re.compile(r"(?:학생)?(?:이름|성명|성함)|학생명|name", re.I)
@@ -47,12 +48,22 @@ def _xlsx(data: bytes) -> list[list]:
     from openpyxl import load_workbook
     book = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     try:
-        return [list(row) for sheet in book.worksheets for row in [(NEW_SHEET,), *sheet.iter_rows(values_only=True)]]
+        out = []
+        for sheet in book.worksheets:
+            sheet.reset_dimensions()  # 표 크기를 잘못 적어 두는 프로그램이 있다.
+            out += [[NEW_SHEET], *map(list, sheet.iter_rows(max_row=3000, max_col=100, values_only=True))]
+        return out
     finally:
         book.close()
 
 
-def _rows(ext: str, data: bytes) -> list[list]:
+def _words(line: str) -> list[str]:
+    """빈칸으로 나눈다. '김 민 수'나 '남궁 민수'처럼 띄어 쓴 이름은 붙인다."""
+    line = re.sub(r"(?<!\S)([가-힣]) ([가-힣])(?: ([가-힣]))?(?!\S)", lambda m: "".join(filter(None, m.groups())), line)
+    return re.sub(r"(?<!\S)(남궁|황보|제갈|선우|독고|사공) (?=[가-힣]{1,2}(?!\S))", r"\1", line).split()
+
+
+def _rows(ext: str, data: bytes, tables: bool = True) -> list[list]:
     if ext in (".xlsx", ".xlsm") or data[:4] == b"PK\x03\x04" and ext == ".xls":
         return _xlsx(data)
     if ext == ".xls":
@@ -72,10 +83,10 @@ def _rows(ext: str, data: bytes) -> list[list]:
         with pymupdf.open(stream=data, filetype="pdf") as doc:
             if doc.needs_pass:
                 raise ExtractError("암호가 걸린 PDF입니다. 암호를 푼 뒤 다시 올려 주세요.")
-            tables = [t.extract() for page in doc for t in page.find_tables().tables]
-            return [row for t in tables for row in t] or [x.split() for page in doc for x in page.get_text(sort=True).splitlines()]
+            found = [row for page in doc for t in page.find_tables().tables for row in t.extract()] if tables else []
+            return found or [_words(x) for page in doc for x in page.get_text(sort=True).splitlines()]
     text = {".docx": _docx, ".hwpx": _hwpx, ".hwp": _hwp}.get(ext, _plain)(data)
-    return [re.split(r"\t|,|\s\|\s", line) if re.search(r"\t|,|\s\|\s", line) else line.split() for line in text.splitlines()]
+    return [re.split(r"\t|,|\s\|\s", line) if re.search(r"\t|,|\s\|\s", line) else _words(line) for line in text.splitlines()]
 
 
 def _cell(value) -> str:
@@ -102,13 +113,22 @@ def _tidy_name(text: str) -> str:
 def _heads(row: list[str]) -> list[tuple[int, int | None]]:
     """제목 줄이면 (이름 칸, 번호 칸) 들을 돌려준다. 명단을 좌우 두 단으로 나눈 출석부도 읽는다."""
     names = [i for i, c in enumerate(row) if NAME_HEAD.fullmatch(c.replace(" ", ""))]
-    out, start = [], 0
-    for at, name in enumerate(names):
-        end = names[at + 1] if at + 1 < len(names) else len(row)
-        spans = [range(start, name), range(name + 1, end)] if at == 0 and len(names) == 1 else [range(start, name)]
-        number = next((i for span in spans for head in NO_HEADS for i in span if head.fullmatch(row[i].replace(" ", ""))), None)
-        out.append((name, number))
-        start = name + 1
+    def find(span):
+        return next((i for head in NO_HEADS for i in span if head.fullmatch(row[i].replace(" ", ""))), None)
+    if not names:
+        return []
+    ends = [*names[1:], len(row)]
+    if find(range(names[0])) is None:  # 번호가 이름 뒤에 온다.
+        return [(name, find(range(name + 1, end))) for name, end in zip(names, ends)]
+    return [(name, find(range(start, name))) for name, start in zip(names, [0, *(n + 1 for n in names)])]
+
+
+def _apart(students: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """번호 없이 이름이 같은 학생에게 (2), (3)을 붙여 한 명이 빠지지 않게 한다."""
+    count, out = Counter(), []
+    for number, name in students:
+        count[name] += not number
+        out.append((number, f"{name} ({count[name]})" if not number and count[name] > 1 else name))
     return out
 
 
@@ -127,15 +147,21 @@ def _by_header(rows: list[list[str]], least: int = 2) -> list[tuple[str, str]]:
             continue
         for block, (name, number) in zip(blocks[-1] if blocks else [], heads):
             text = row[name] if name < len(row) else ""
-            if re.search(r"[^\W\d_]", text) and len(text) <= 30 and not NOT_NAME.fullmatch(text.replace(" ", "")):
-                block.append((_number(row[number]) if number is not None and number < len(row) else "", _tidy_name(text)))
-    return [s for block in blocks for column in block for s in column]
+            no = _number(row[number]) if number is not None and number < len(row) else ""
+            if re.search(r"[^\W\d_]", text) and len(text) <= 30 and (not NOT_NAME.fullmatch(text.replace(" ", "")) or no and text == "정원"):
+                block.append((no, _tidy_name(text)))
+    return [s for block in blocks for s in _apart([s for column in block for s in column])]
 
 
 def _by_look(rows: list[list[str]]) -> list[tuple[str, str]]:
     """제목 줄이 없거나 칸이 한 줄씩 풀려 나온 글에서 번호와 이름을 차례로 찾는다."""
+    cells = [c for row in rows for c in row if c and c != NEW_SHEET]
+    kinds = "".join("n" if _number(c) else "w" if _looks_name(c) else "" for c in cells)
+    if re.match(r"wn(?:wn)*$", kinds):  # 이름 다음에 번호가 나온다. 순서를 바꾸어 읽는다.
+        cells = [c for c in cells if _number(c) or _looks_name(c)]
+        cells = [c for pair in zip(cells[1::2], cells[::2]) for c in pair]
     out, number = [], ""
-    for cell in (c for row in rows for c in row):
+    for cell in cells:
         both = re.fullmatch(r"(\d{1,12})\s*[.)번]?\s*([가-힣]{2,4})", cell)
         if both and _looks_name(both[2]):
             out.append((both[1], both[2]))
@@ -149,8 +175,11 @@ def _by_look(rows: list[list[str]]) -> list[tuple[str, str]]:
     if len(numbered) * 2 > len(out):
         return numbered
     # 번호가 없으면 명단인지 보통 글인지 알 수 없다. 이름이 절반을 넘을 때만 명단으로 본다.
-    cells = [c for row in rows for c in row if c and c != NEW_SHEET]
-    return out if len(out) * 2 > len(cells) else []
+    return _apart(out) if len(out) * 2 > len(cells) else []
+
+
+def _find(rows: list[list[str]]) -> list[tuple[str, str]]:
+    return list(dict.fromkeys(_by_header(rows) or _by_look(rows) or _by_header(rows, 1)))  # 달마다 시트를 나눈 출석부는 같은 학생이 되풀이된다.
 
 
 def read(name: str, data: bytes) -> list[str]:
@@ -159,12 +188,15 @@ def read(name: str, data: bytes) -> list[str]:
     if ext not in SUPPORTED:
         raise ExtractError("출석부는 XLSX, CSV, TXT, HWP, HWPX, DOCX, PDF 파일로 올려 주세요.")
     try:
+        check_size(data)
         rows = [[_cell(c) for c in row] for row in _rows(ext, data)]
+        found = _find(rows)
+        if not found and ext == ".pdf":  # 표에 이름이 없으면 표 밖의 글에서 찾는다.
+            found = _find([[_cell(c) for c in row] for row in _rows(ext, data, tables=False)])
     except ExtractError:
         raise
     except Exception as exc:
         raise ExtractError(f"{name} 파일을 열 수 없습니다. 손상되었거나 암호가 걸려 있습니다.") from exc
-    found = list(dict.fromkeys(_by_header(rows) or _by_look(rows) or _by_header(rows, 1)))  # 달마다 시트를 나눈 출석부는 같은 학생이 되풀이된다.
     if not found:
         raise ExtractError(f"{name} 에서 학생 이름을 찾지 못했습니다. '이름' 칸이 있는지 확인하거나 명단을 붙여 넣어 주세요.")
     numbers = [n for n, _ in found]

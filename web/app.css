@@ -33,7 +33,6 @@ main:focus { outline: none; }
 .btn.primary:hover { background: var(--pine-dark); color: #fff; }
 .btn.small { min-height: 34px; padding: 4px 11px; font-size: .87rem; }
 .btn.danger:hover { border-color: var(--pen); color: var(--pen); }
-.btn.danger.primary { background: var(--pen); border-color: var(--pen); color: #fff; }
 .btn:disabled { opacity: .55; cursor: not-allowed; }
 .btn.busy::before { content: ""; width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent;
   border-radius: 50%; animation: spin .8s linear infinite; }
@@ -370,7 +369,6 @@ dialog:has(.seen) { width: min(560px, calc(100vw - 32px)); }
 @media (max-width: 560px) {
   .two { grid-template-columns: minmax(0, 1fr); }
   .rates li { grid-template-columns: minmax(0, 1fr) 80px 44px; gap: 9px; }
-  .menu.wide > div { max-width: calc(100vw - 40px); }
   .summary { grid-template-columns: 1fr 1fr; }
   .counts { grid-template-columns: 1fr 1fr; }
   .card { padding: 17px; }

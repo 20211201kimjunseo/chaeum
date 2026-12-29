@@ -18,6 +18,10 @@ class LLMError(Exception):
     """사용자에게 그대로 보여줄 수 있는 모델 오류."""
 
 
+def _here() -> bool:
+    return urlsplit(config.OLLAMA_URL).hostname in ("127.0.0.1", "localhost")
+
+
 def _choice_file():
     return config.DATA_DIR / "model.txt"
 
@@ -50,7 +54,7 @@ def _parse(text: str) -> dict:
 
 
 def _ollama(messages: list[dict], schema: dict, temperature: float, attempt: int = 0) -> str:
-    res = httpx.post(f"{config.OLLAMA_URL}/api/chat", timeout=300, json={
+    res = httpx.post(f"{config.OLLAMA_URL}/api/chat", timeout=300, trust_env=not _here(), json={  # 이 컴퓨터로 가는 요청은 프록시를 거치지 않는다.
         "model": model(), "messages": messages, "stream": False, "think": False, "format": schema,
         "keep_alive": "15m",
         "options": {"temperature": temperature, "repeat_penalty": 1 + 0.1 * attempt, "num_ctx": config.OLLAMA_NUM_CTX, "num_predict": 3000}})
@@ -108,7 +112,7 @@ def chat_json(system: str, user: str, schema: dict, temperature: float = 0.4) ->
 
 def wake(wait: float = 25) -> None:
     """이 컴퓨터의 Ollama 가 꺼져 있으면 켠다. 채움을 꺼도 Ollama 는 그대로 둔다."""
-    if config.PROVIDER != "ollama" or urlsplit(config.OLLAMA_URL).hostname not in ("127.0.0.1", "localhost"):
+    if config.PROVIDER != "ollama" or not _here():
         return
 
     def alive() -> bool:
@@ -137,7 +141,7 @@ def status() -> dict:
            "host": "" if config.PROVIDER == "ollama" else urlsplit(config.API_BASE).hostname or ""}
     if config.PROVIDER == "ollama":
         try:
-            res = httpx.get(f"{config.OLLAMA_URL}/api/tags", timeout=3)
+            res = httpx.get(f"{config.OLLAMA_URL}/api/tags", timeout=3, trust_env=not _here())
             res.raise_for_status()
             names = [m["name"] for m in res.json().get("models", [])]
             out["models"] = [m for m in config.OLLAMA_MODELS if m["id"] in names]

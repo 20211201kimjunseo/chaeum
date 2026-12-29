@@ -574,7 +574,7 @@ class RosterTest(unittest.TestCase):
                 roster.read(name, data)
 
     def test_api(self):
-        with TestClient(app) as c:
+        with TestClient(app, base_url="http://localhost") as c:
             r = c.post("/api/rosters/read", files={"file": ("3반.csv", "번호,이름\n1,김민수".encode())}).json()
             self.assertEqual(r, {"name": "3반", "students": ["1 김민수"]})
             self.assertEqual(c.get("/api/rosters").json(), [])  # 읽기만으로는 저장하지 않는다.
@@ -745,7 +745,7 @@ class ExamTest(unittest.TestCase):
         for p in (patch.object(exam, "serve", lambda: 8030), patch.object(llm, "status", lambda: READY), patch.object(llm, "chat_json", fake_llm)):
             p.start()
             self.addCleanup(p.stop)
-        self.t = TestClient(app)
+        self.t = TestClient(app, base_url="http://localhost")
         self.t.__enter__()
         self.addCleanup(self.t.__exit__, None, None, None)
         self.lid = self.t.post("/api/lessons", files={"files": ("a.txt", TEXT.encode())}, data={"objectives": "광합성"}).json()["id"]
@@ -1016,7 +1016,7 @@ class ExamTest(unittest.TestCase):
 class ApiTest(unittest.TestCase):
     def test_flow(self):
         with patch.object(llm, "chat_json", fake_llm), patch.object(llm, "status", lambda: READY), \
-                TestClient(app) as c:
+                TestClient(app, base_url="http://localhost") as c:
             r = c.post("/api/lessons", files={"files": ("광합성.txt", TEXT.encode())}, data={"grade": "중2"})
             lid = r.json()["id"]
             url = f"/api/lessons/{lid}"
@@ -1073,7 +1073,7 @@ class ApiTest(unittest.TestCase):
                 raise KeyError("beliefs")
             return real(*args, **kwargs)
         with patch.object(llm, "chat_json", fake_llm), patch.object(llm, "status", lambda: READY), \
-                patch.object(generate, "make_item", flaky), TestClient(app) as c:
+                patch.object(generate, "make_item", flaky), TestClient(app, base_url="http://localhost") as c:
             lid = c.post("/api/lessons", files={"files": ("a.txt", TEXT.encode())}, data={"objectives": "목표"}).json()["id"]
             sid = c.post(f"/api/lessons/{lid}/sets", json={"counts": {"choice": 2}, "mix": {"중": 1}}).json()["id"]
             for _ in range(100):
@@ -1085,7 +1085,7 @@ class ApiTest(unittest.TestCase):
             self.assertIn("1개", s["message"])
 
     def test_scope_add_and_excel(self):
-        with patch.object(llm, "chat_json", fake_llm), patch.object(llm, "status", lambda: READY), TestClient(app) as c:
+        with patch.object(llm, "chat_json", fake_llm), patch.object(llm, "status", lambda: READY), TestClient(app, base_url="http://localhost") as c:
             lid = c.post("/api/lessons", files=[("files", (f"{n}.txt", f"{n} 단원. {TEXT}".encode())) for n in "가나다"], data={"objectives": "광합성"}).json()["id"]
             pages = [p["id"] for p in c.get(f"/api/lessons/{lid}").json()["pages"]]
             body = {"counts": {"choice": 2}, "mix": {"중": 1}, "scope": [pages[1], pages[1]]}
@@ -1122,7 +1122,7 @@ class ApiTest(unittest.TestCase):
     def test_title_from_material(self):
         def titled(*args, **kwargs):
             return {**fake_llm(*args, **kwargs), "title": "광합성과 증산 작용"}
-        with patch.object(llm, "chat_json", titled), TestClient(app) as c:
+        with patch.object(llm, "chat_json", titled), TestClient(app, base_url="http://localhost") as c:
             for typed, want in (("", "광합성과 증산 작용"), ("내 제목", "내 제목")):
                 lid = c.post("/api/lessons", files={"files": ("ds5.txt", TEXT.encode())}, data={"title": typed}).json()["id"]
                 c.post(f"/api/lessons/{lid}/analyze")
@@ -1130,7 +1130,7 @@ class ApiTest(unittest.TestCase):
                 c.delete(f"/api/lessons/{lid}")
 
     def test_settings(self):
-        with patch.object(llm, "status", lambda: READY), TestClient(app) as c:
+        with patch.object(llm, "status", lambda: READY), TestClient(app, base_url="http://localhost") as c:
             self.assertEqual(c.get("/api/settings").json(), {"school": "", "high": 80, "mid": 50})
             self.assertEqual(c.put("/api/settings", json={"high": 50, "mid": 60}).status_code, 422)
             c.put("/api/settings", json={"school": " 채움중 ", "high": 90, "mid": 60})
@@ -1138,7 +1138,7 @@ class ApiTest(unittest.TestCase):
             c.put("/api/settings", json={"school": "", "high": 80, "mid": 50})
 
     def test_pages_are_not_cached(self):
-        with TestClient(app) as c:
+        with TestClient(app, base_url="http://localhost") as c:
             for url in ("/", "/print", "/app.js", "/app.css"):
                 r = c.get(url)
                 self.assertEqual((r.status_code, r.headers["cache-control"]), (200, "no-cache"))
@@ -1146,7 +1146,7 @@ class ApiTest(unittest.TestCase):
     def test_model_down_is_reported(self):
         def down(*_a, **_k):
             raise llm.LLMError("모델 서버에 연결할 수 없습니다.")
-        with patch.object(llm, "chat_json", down), patch.object(llm, "status", lambda: READY), TestClient(app) as c:
+        with patch.object(llm, "chat_json", down), patch.object(llm, "status", lambda: READY), TestClient(app, base_url="http://localhost") as c:
             lid = c.post("/api/lessons", files={"files": ("a.txt", TEXT.encode())},
                          data={"objectives": "목표"}).json()["id"]
             sid = c.post(f"/api/lessons/{lid}/sets", json={"counts": {"ox": 3}, "mix": {"중": 1}}).json()["id"]

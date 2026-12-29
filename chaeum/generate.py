@@ -159,15 +159,20 @@ SYMBOLS = {"times": "×", "div": "÷", "cdot": "·", "pm": "±", "leq": "≤", "
            "longrightarrow": "→", "Rightarrow": "⇒", "to": "→", "circ": "°"}
 
 
+POWERS = str.maketrans("0123456789n+-", "⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ⁺⁻")
+
+
 def _plain_math(text: str) -> str:
     """모델이 LaTeX 으로 쓴 수식을 화면과 종이에서 그대로 읽히는 글로 바꾼다."""
+    text = re.sub(r"\^(?:\{([0-9n+\-]+)\}|([0-9n])(?![0-9]))", lambda m: (m[1] or m[2]).translate(POWERS), text)
+    text = re.sub(r"\^\{([^{}]+)\}", r"^(\1)", text)
     for _ in range(3):  # 겹친 분수까지 푼다.
         text = re.sub(r"\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", text)
         text = re.sub(r"\\sqrt\{([^{}]*)\}", r"√(\1)", text)
         text = re.sub(r"\\(?:text|mathrm|mathbf)\{([^{}]*)\}", r"\1", text)
     text = re.sub(r"\\([A-Za-z]+)", lambda m: SYMBOLS.get(m[1], "" if m[1] in ("left", "right") else m[0]), text)
-    text = re.sub(r"\$([^$\n]+)\$", r"\1", text)
-    text = re.sub(r"\^\{?([0-9n])\}?(?![0-9])", lambda m: "⁰¹²³⁴⁵⁶⁷⁸⁹"[int(m[1])] if m[1] != "n" else "ⁿ", text)
+    # '$5 and the pen costs $3'의 달러 표시는 수식이 아니다.
+    text = re.sub(r"\$(?!\d[\d,.]*\s+[A-Za-z가-힣]{2,}[^$=+*/^]*\$)([^$\n]+)\$", r"\1", text)
     return re.sub(r"\\[()\[\]]", "", text)
 
 
@@ -188,7 +193,7 @@ def _tidy(value):
     return value
 
 
-LABEL = r"(?:[A-Ea-e가-마1-5][).](?=\s|[가-힣])|[①-⑤]|\([A-Ea-e가-마1-5]\))\s*"
+LABEL = r"(?:[A-Ea-e가-마1-5][).](?=\s|[가-힣])|[①-⑤]|\([A-Ea-e가-마1-5]\)(?!\s*/))\s*"  # (1)/(2) 는 보기 번호가 아니라 분수다.
 
 
 def _leaks(question: str, correct: str, wrong: list[str]) -> bool:
@@ -535,6 +540,7 @@ def _again(index: Index, item: dict, previous: list[dict]) -> str:
 
 
 LEAK = "앞의 문항과 정답이 서로 드러납니다. 앞의 문항에 나오지 않은 내용을 묻습니다."
+UNSURE = "AI 검사를 마치지 못했습니다. 정답을 직접 확인해 주세요."
 
 
 def _told(item: dict, previous: list[dict]) -> str:
@@ -664,6 +670,10 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
             raw = llm.chat_json(SYSTEM, user, schema, temperature=0.3 + 0.15 * attempt)
             item = build_item(kind, raw, rng) if form == "basic" else build_form(form, raw, rng)
             _check_reasons(item)
+        except llm.LLMError:
+            if best is None:
+                raise
+            break  # 앞에서 만든 문항이 있으면 검토할 점을 적어 그것이라도 돌려준다.
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             last_error = str(exc)
             continue
@@ -690,11 +700,19 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
                       lambda: _untaught(item, lesson),
                       lambda: _review(item, source),
                       lambda: _beliefs({**item, "type": kind}, source)):
-            note = check()
+            try:
+                note = check()
+            except llm.LLMError:
+                if best is None:
+                    raise
+                note = UNSURE
+            except (ValueError, KeyError, TypeError, AttributeError):
+                note = UNSURE
             if note:
                 notes.append(note)
-                if attempt < 3:
-                    break  # 다시 만들 문항이므로 남은 확인은 건너뛴다.
+                # 다시 만들 문항이므로 남은 확인은 건너뛴다. LEAK 은 나중에 떼므로 다른 확인까지 마쳐야 한다.
+                if attempt < 3 and note != LEAK:
+                    break
         for extra in ("lines", "beliefs"):
             item.pop(extra, None)
         said = item["choices"][item["answer"]] if item["choices"] else item["answer"]
@@ -712,8 +730,11 @@ def make_item(index: Index, lesson: dict, slot: dict, previous: list[dict], rng:
             last_error += " → 빠진 값과 규칙을 자료에서 찾아 question 앞부분에 모두 적는다."
     if best:
         best["notes"] = [n for n in best["notes"] if n != LEAK]  # 시험지 전체를 검사할 때 어느 문항인지까지 알린다.
-        best["objective"] = _goal(best, lesson, slot["objective"])
-        doubt = _doubt(best, lesson)  # 자료가 그런 것이라 다시 만들지 않고 알리기만 한다.
+        try:
+            best["objective"] = _goal(best, lesson, slot["objective"])
+            doubt = _doubt(best, lesson)  # 자료가 그런 것이라 다시 만들지 않고 알리기만 한다.
+        except (llm.LLMError, ValueError, KeyError, TypeError, AttributeError):
+            doubt = "" if UNSURE in best["notes"] else UNSURE
         if doubt:
             best["notes"].append(doubt)
         return best
@@ -803,7 +824,8 @@ JOSA = {"라고": "(이)라고", "이라고": "(이)라고", "를": "을(를)", 
 
 def _hide_ending(question: str) -> str:
     """빈칸 뒤의 '를'이나 '이라고'는 답에 받침이 있는지 알려 주므로 둘 다 적는다."""
-    return re.sub(r"(\(\s{2,}\))\s*(" + "|".join(sorted(JOSA, key=len, reverse=True)) + r")(?=[\s.,?]|$|하|부)", lambda m: m[1] + JOSA[m[2]], question)
+    # '( ) 이 낱말은'의 '이'와 '( ) 이하'의 '이'는 조사가 아니다.
+    return re.sub(r"(\(\s{2,}\))(?!\s+이\s)\s*(" + "|".join(sorted(JOSA, key=len, reverse=True)) + r")(?=[\s.,?]|$|부|(?<=라고)하)", lambda m: m[1] + JOSA[m[2]], question)
 
 
 def _check_tasks(tasks: list[dict], source: str) -> list[str]:

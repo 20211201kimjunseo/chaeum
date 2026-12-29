@@ -1,4 +1,4 @@
-// 본 화면과 인쇄 화면이 함께 쓰는 도구
+// 교사 화면, 학생 화면, 인쇄 화면이 함께 쓰는 도구
 export const TYPES = { choice: "객관식", ox: "OX", short: "단답형", essay: "서술형" };
 export const LEVELS = ["하", "중", "상"];
 
