@@ -1013,6 +1013,138 @@ class ExamTest(unittest.TestCase):
         self.assertIsNone(exam.grade({"type": "short", "answer": "3.5", "accepted": []}, "35"))
 
 
+    def test_same_name_in_two_classes(self):
+        self.t.put("/api/rosters", json={"name": "5반", "students": ["20241 김하늘", "최나무"]})
+        self.addCleanup(self.t.delete, "/api/rosters", params={"name": "5반"})
+        code = self.open()
+        self.enter(code, "20241 김하늘").post("/api/submit", json={"answers": {self.ids[1]: "O"}})
+        self.t.post(self.url + "/exam/close")
+        self.open(room="5반", begin=False)
+        self.assertEqual(self.state()["exam"]["expected"], ["20241 김하늘 (5반)", "최나무"])
+        c = self.enter(code, "20241 김하늘", room="5반")
+        self.t.post(self.url + "/exam/begin")
+        c.post("/api/submit", json={"answers": {self.ids[1]: "X"}})
+        marks = {s["name"]: s["marks"].get(self.ids[1]) for s in self.state()["result"]["students"]}
+        self.assertEqual((marks["20241 김하늘"], marks["20241 김하늘 (5반)"]), (1, 0))
+        self.t.post(self.url + "/exam/close")
+        self.open()  # 앞 반이 다시 보아도 이름이 바뀌지 않는다.
+        self.assertIn("20241 김하늘", self.state()["exam"]["expected"])
+        self.assertEqual(self.t.put(self.url + "/result", json=self.state()["result"]).status_code, 200)
+
+    def test_answers_that_cannot_be_chosen(self):
+        c = self.enter(self.open(), "20241 김하늘")
+        c.post("/api/submit", json={"answers": {self.ids[0]: "abc", self.ids[1]: "Z"}})
+        self.assertEqual(self.state()["exam"]["entries"][0]["answers"][self.ids[0]], "")
+        self.t.post(self.url + "/exam/close")
+        with db.connect() as con:  # 예전 버전이 저장한 답과 시험 뒤에 없앤 보기
+            con.execute("UPDATE entry SET answers=?", (db.dumps({self.ids[0]: "4", self.ids[1]: "O"}),))
+        self.assertEqual(exam.common_wrong(self.state()), {})
+
+    def test_class_is_kept_during_exam(self):
+        self.open()
+        for call in (self.t.delete, lambda url, params: self.t.post(url + "/codes", params=params)):
+            self.assertEqual(call("/api/rosters", params={"name": "3반"}).status_code, 409)
+        self.assertEqual(self.t.post(self.url + "/exam/more", json={"minutes": 5}).status_code, 409)  # 시간 제한이 없다.
+        self.t.post(self.url + "/exam/close")
+
+    def test_other_sites_are_refused(self):
+        self.assertEqual(self.t.get("/api/rosters", headers={"host": "evil.example"}).status_code, 403)
+        self.assertEqual(self.t.post(self.url + "/exam/close", headers={"origin": "http://evil.example"}).status_code, 403)
+        self.assertEqual(self.t.get("/api/rosters", headers={"origin": "http://localhost:8020"}).status_code, 200)
+
+    def test_excel_with_control_characters(self):
+        self.t.put(self.url + "/result", json={"students": [{"name": "가\x0b나", "marks": {}}]})
+        self.assertEqual(self.t.get(self.url + "/result.xlsx").status_code, 200)
+
+
+class FixTest(unittest.TestCase):
+    def names(self, name, text):
+        return roster.read(name, text.encode() if isinstance(text, str) else text)
+
+    def test_roster_order_and_same_names(self):
+        self.assertEqual(self.names("a.txt", "김민수\n20101\n이영희\n20102\n박철수\n20103"), ["20101 김민수", "20102 이영희", "20103 박철수"])
+        self.assertEqual(self.names("a.txt", "이름\n김민수\n이영희\n김민수"), ["김민수", "이영희", "김민수 (2)"])
+        self.assertEqual(self.names("a.csv", "이름,번호,이름,번호\n김민수,1,이영희,2"), ["1 김민수", "2 이영희"])
+        self.assertEqual(self.names("a.txt", "번호 이름\n1 김 민 수\n3 남궁 민수"), ["1 김민수", "3 남궁민수"])
+        self.assertEqual(self.names("a.csv", "번호,이름\n1,정원\n2,김민수"), ["1 정원", "2 김민수"])
+
+    def test_roster_with_stray_cell(self):
+        from openpyxl import Workbook
+        book, buf = Workbook(), io.BytesIO()
+        for row in (["번호", "이름"], [1, "김민수"], [2, "이영희"]):
+            book.active.append(row)
+        book.active.cell(200000, 1000, "x")
+        book.save(buf)
+        began = time.monotonic()
+        self.assertEqual(self.names("a.xlsx", buf.getvalue()), ["1 김민수", "2 이영희"])
+        self.assertLess(time.monotonic() - began, 5)
+
+    def test_math_text(self):
+        plain = generate._plain_math
+        self.assertEqual(plain(r"\frac{1}{2}"), "(1)/(2)")
+        self.assertEqual(plain("$2^{n+1}$"), "2ⁿ⁺¹")
+        self.assertEqual(plain(r"\frac{x^{2}}{2}"), "(x²)/(2)")
+        self.assertEqual(plain("The book costs $5 and the pen costs $3."), "The book costs $5 and the pen costs $3.")
+        wrong = [{"text": rf"\frac{{1}}{{{n}}}", "reason": "그렇게 계산했다고 생각했다."} for n in (3, 4, 5, 6)]
+        item = generate.build_item("choice", {"question": "반을 분수로 나타내면?", "correct": r"\frac{1}{2}", "wrong": wrong, "explanation": "반이에요."}, random.Random(1))
+        self.assertEqual(item["choices"][item["answer"]], "(1)/(2)")
+        self.assertEqual(generate._hide_ending("(      ) 이하의 수, (      )라고 한다"), "(      ) 이하의 수, (      )(이)라고 한다")
+
+    def test_opposite_words_and_units(self):
+        for a, b in (("비대칭", "대칭"), ("불포화지방", "포화지방"), ("5 km", "5 m")):
+            self.assertFalse(same_answer(a, b), a)
+        self.assertTrue(same_answer("1000", "1,000"))
+
+    def test_contents_page_is_not_the_end(self):
+        pages = [{"id": i, "file": "a.pdf", "no": i, "unit": "쪽", "text": f"광합성 {i}단계에서는 식물이 빛에너지를 이용하여 양분을 만든다."} for i in range(1, 11)]
+        pages[0]["text"] = "차례\n광합성의 원리 3\n참고문헌 120"
+        pages[8]["text"] += "\n참고문헌\n홍길동. 식물의 이해를 돕는 책이다."
+        used = {s["page_id"] for s in Index(pages).sentences}
+        self.assertIn(5, used)
+        self.assertNotIn(10, used)
+
+    def test_leak_does_not_hide_wrong_answer(self):
+        with patch.object(llm, "chat_json", fake_llm), patch.object(generate, "_told", lambda *_: generate.LEAK), \
+                patch.object(generate, "_solve", lambda *_: "다시 풀었더니 다른 답"):
+            item = generate.make_item(Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": TEXT}]), {"title": "a", "subject": "", "grade": "", "objectives": ["광합성"], "concepts": []},
+                                      {"type": "choice", "difficulty": "중", "objective": "광합성", "form": "basic"}, [])
+        self.assertIn("다시 풀었더니 다른 답", item["notes"])
+
+    def test_item_is_kept_when_model_stops(self):
+        def solve(*_):
+            solve.n += 1
+            if solve.n > 1:
+                raise llm.LLMError("끊김")
+            return "다시 풀었더니 다른 답"
+        solve.n = 0
+        with patch.object(llm, "chat_json", fake_llm), patch.object(generate, "_solve", solve):
+            item = generate.make_item(Index([{"id": 1, "file": "a", "no": 1, "unit": "쪽", "text": TEXT}]), {"title": "a", "subject": "", "grade": "", "objectives": ["광합성"], "concepts": []},
+                                      {"type": "choice", "difficulty": "중", "objective": "광합성", "form": "basic"}, [])
+        self.assertTrue(item["notes"])
+
+    def test_hwpx_gaps_and_docx_cells(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("Contents/section0.xml", '<s xmlns:h="x"><h:p><h:t>광합성은<h:tab/>빛을<h:nbSpace/>써서 양분을 만드는 과정이다. 엽록체에서 일어나며 산소가 함께 나온다.</h:t></h:p></s>')
+        self.assertIn("광합성은 빛을 써서", extract("a.hwpx", buf.getvalue())[0][0]["text"])
+        from docx import Document
+        doc, buf = Document(), io.BytesIO()
+        table = doc.add_table(1, 3)
+        table.cell(0, 0).merge(table.cell(0, 1)).text = "합친 칸에 적힌 광합성의 정의와 설명"
+        table.cell(0, 2).add_table(1, 1).cell(0, 0).text = "안쪽 표에 적힌 엽록체와 엽록소의 설명"
+        doc.save(buf)
+        text = extract("a.docx", buf.getvalue())[0][0]["text"]
+        self.assertEqual(text.count("합친 칸"), 1)
+        self.assertIn("안쪽 표", text)
+
+    def test_huge_archive(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("Contents/section0.xml", "0" * 3000)
+        with patch("chaeum.extract.MAX_UNPACKED", 1000), self.assertRaisesRegex(ExtractError, "너무 커서"):
+            extract("a.hwpx", buf.getvalue())
+
+
 class ApiTest(unittest.TestCase):
     def test_flow(self):
         with patch.object(llm, "chat_json", fake_llm), patch.object(llm, "status", lambda: READY), \

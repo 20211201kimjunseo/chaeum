@@ -85,13 +85,21 @@ section li, section .f { margin-bottom: 9px; break-inside: avoid; }
 import { typeName, questionHtml, esc, api, answerText, showsPoints, total } from "/common.js";
 const query = new URLSearchParams(location.search), view = query.get("view"), level = query.get("level");
 const paper = document.getElementById("paper");
+// 글꼴 주소를 받을 때까지 기다린다. 인터넷이 막힌 곳에서는 3초만 기다리고 컴퓨터의 글꼴로 만든다.
+const fontSheet = new Promise((done) => {
+  const link = document.querySelector('link[rel="stylesheet"]');
+  if (link.media === "all") return done();
+  link.addEventListener("load", done);
+  link.addEventListener("error", done);
+  setTimeout(done, 3000);
+});
 const head = (set, title, right) => `<header><h1>${esc(title)}</h1><div class="meta"><span>${esc([set.school, set.lesson.grade, set.lesson.subject, set.lesson.unit, set.lesson.title].filter(Boolean).join(" "))}</span><span>${right}</span></div></header>`;
 const NAME = "____학년 ____반 ____번 &nbsp;이름 ______________";
 const mark = (i) => String.fromCharCode(0x2460 + i);
 
 function student(it, i, items) {
   // 짧은 보기는 실제 시험지처럼 한 줄에 여럿 놓는다.
-  const longest = Math.max(0, ...it.choices.map((c) => c.length)), across = longest <= 3 ? 5 : longest <= 6 ? 3 : longest <= 11 ? 2 : 1;
+  const longest = Math.max(0, ...it.choices.map((c) => c.length)), across = longest <= 2 ? 5 : longest <= 5 ? 3 : longest <= 9 ? 2 : 1;
   const body = it.type === "choice" ? `<ol class="choices n${across}">${it.choices.map((c, n) => `<li><span>${mark(n)}</span><span>${esc(c)}</span></li>`).join("")}</ol>`
     : it.type === "ox" ? '<p class="blank ox">( &nbsp;O&nbsp; , &nbsp;X&nbsp; )</p>'
     : it.type === "short" ? '<p class="blank">답: <i></i></p>' : '<div class="lines"><i></i><i></i><i></i><i></i></div>';
@@ -111,6 +119,7 @@ async function exam(set) {
   };
   let cols = addSheet();
   cols[0].innerHTML = set.items.map(student).join("");
+  await fontSheet;
   await document.fonts.ready; // 글꼴이 들어온 뒤에 재야 높이가 맞는다.
   const items = [...cols[0].children];
   cols[0].replaceChildren();
